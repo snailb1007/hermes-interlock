@@ -1,0 +1,262 @@
+"""Quote-aware shell inspection used by the policy engine.
+
+The point of this module is to *not* mistake a read for a write:
+
+* ``cmd 2>&1`` and ``cmd >&2`` are fd duplication, not file writes.
+* ``cmd >/dev/null`` and ``2>/dev/null`` are null sinks.
+* ``sed -n 1,20p file`` reads; only ``sed -i`` (or ``--in-place``) writes.
+* ``cp <control> /tmp/x`` writes to ``/tmp/x``; only the destination counts.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+
+__all__ = [
+    "strip_comments",
+    "segments",
+    "argv",
+    "redirect_targets",
+    "sed_inplace",
+    "copy_destination",
+    "write_targets",
+    "env_mutations",
+    "commands",
+]
+
+_NULL_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero", "/dev/zero "})
+_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ASSIGN = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
+_COPY = frozenset({"cp", "mv", "install", "ln", "rsync", "tee", "truncate", "dd"})
+_SED = frozenset({"sed", "gsed"})
+_ENV_BUILTINS = frozenset({"export", "unset", "env", "setenv"})
+
+
+def strip_comments(text: str) -> str:
+    """Drop ``#`` comments, keeping ``#`` inside quotes and mid-word ``#``."""
+    out: list[str] = []
+    quote = ""
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\\\"'":
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def segments(text: str) -> list[str]:
+    """Split a command line into simple commands on unquoted separators."""
+    clean = strip_comments(text)
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(clean):
+        ch = clean[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in "\n;&|":
+            parts.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def argv(segment: str) -> list[str]:
+    """Tokenize one simple command; never raises."""
+    try:
+        return shlex.split(segment, comments=False, posix=True)
+    except ValueError:
+        return segment.split()
+
+
+def _read_target(text: str, start: int) -> tuple[str, int]:
+    quote = ""
+    buf: list[str] = []
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            i += 1
+            continue
+        if ch in " \t\n;&|":
+            break
+        buf.append(ch)
+        i += 1
+    return "".join(buf), i
+
+
+def redirect_targets(segment: str) -> list[str]:
+    """Paths opened for writing by ``>``/``>>``/``&>`` (fd duplication excluded)."""
+    targets: list[str] = []
+    i = 0
+    quote = ""
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "\"'":
+            quote = ch
+            i += 1
+            continue
+        if ch != ">":
+            i += 1
+            continue
+        j = i + 1
+        if j < n and segment[j] == ">":
+            j += 1
+        if j < n and segment[j] == "&":
+            # >&2, >&1, 2>&1 (already consumed by the '>' branch): fd dup.
+            j += 1
+            while j < n and (segment[j].isdigit() or segment[j] == "-"):
+                j += 1
+            i = j
+            continue
+        if j < n and segment[j] == "|":
+            j += 1
+        while j < n and segment[j] in " \t":
+            j += 1
+        if j >= n:
+            break
+        target, i = _read_target(segment, j)
+        if target and target not in _NULL_SINKS:
+            targets.append(target)
+    return targets
+
+
+def sed_inplace(tokens: list[str]) -> bool:
+    """True when a sed invocation edits in place."""
+    if not tokens or os.path.basename(tokens[0]) not in _SED:
+        return False
+    for token in tokens[1:]:
+        if token == "--":
+            return False
+        if token.startswith("--in-place"):
+            return True
+        if token.startswith("-") and not token.startswith("--") and "i" in token[1:]:
+            return True
+        if not token.startswith("-"):
+            break
+    return False
+
+
+def copy_destination(tokens: list[str]) -> list[str]:
+    """Destination operands of cp/mv/install/ln/rsync/tee (honours -t/--target-directory)."""
+    if not tokens:
+        return []
+    rest = tokens[1:]
+    for idx, token in enumerate(rest):
+        if token in ("-t", "--target-directory"):
+            return rest[idx + 1: idx + 2]
+        if token.startswith("--target-directory="):
+            return [token.split("=", 1)[1]]
+        if token.startswith("-t") and not token.startswith("--") and len(token) > 2:
+            return [token[2:]]
+    operands = [t for t in rest if not t.startswith("-")]
+    return operands[-1:]
+
+
+def write_targets(segment: str) -> list[str]:
+    """Every path this simple command may write to."""
+    targets = list(redirect_targets(segment))
+    tokens = argv(segment)
+    if not tokens:
+        return targets
+    binary = os.path.basename(tokens[0])
+    if binary in _COPY:
+        targets.extend(copy_destination(tokens))
+    elif binary in _SED and sed_inplace(tokens):
+        operands = [t for t in tokens[1:] if not t.startswith("-") and t not in ("-e", "-f")]
+        targets.extend(operands[-1:])
+    return [t for t in targets if t]
+
+
+def env_mutations(segment: str) -> list[str]:
+    """Environment variable names assigned, exported, or unset by this command."""
+    tokens = argv(segment)
+    names: list[str] = []
+    i = 0
+    while i < len(tokens):
+        match = _ASSIGN.match(tokens[i])
+        if not match:
+            break
+        names.append(match.group(1))
+        i += 1
+    if i >= len(tokens):
+        return names
+    binary = os.path.basename(tokens[i])
+    rest = tokens[i + 1:]
+    if binary == "export":
+        for token in rest:
+            match = _ASSIGN.match(token)
+            if match:
+                names.append(match.group(1))
+            elif _NAME.match(token):
+                names.append(token)
+    elif binary == "unset":
+        names.extend(t for t in rest if _NAME.match(t))
+    elif binary == "env":
+        j = 0
+        while j < len(rest):
+            token = rest[j]
+            if token in ("-u", "--unset") and j + 1 < len(rest):
+                names.append(rest[j + 1])
+                j += 2
+                continue
+            match = _ASSIGN.match(token)
+            if match:
+                names.append(match.group(1))
+                j += 1
+                continue
+            if token.startswith("-"):
+                j += 1
+                continue
+            break
+    return names
+
+
+def commands(text: str) -> list[list[str]]:
+    """Every simple command in a command line, as argv lists."""
+    return [tokens for tokens in (argv(seg) for seg in segments(text)) if tokens]

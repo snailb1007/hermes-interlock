@@ -1,0 +1,110 @@
+name: role-guard
+label: Role Guard
+version: 0.2.0
+manifest_version: 2
+api_version: 1
+license: MIT
+homepage: https://github.com/snailb/hermes-interlock/tree/main/role-guard
+author: snailb
+description: >
+  Two-phase pre_tool_call contract and role boundary guard: always-enforced
+  control/env/DB/title protections that run before the kill switch and apply to
+  every profile, plus declarative per-profile write, shell, and worktree isolation.
+  Disclosure: blocks tool calls by regex against the configuration below.
+kind: standalone
+requires_hermes: ">=0.23.6"
+tags: [kanban, security, guardrails, multi-agent]
+provides_tools: []
+provides_hooks:
+  - pre_tool_call
+optional_env:
+  - HERMES_PROFILE
+  - HERMES_KANBAN_WORKSPACE
+
+config_schema:
+  enabled:
+    type: bool
+    default: true
+    description: "Master toggle. always_enforced rules still apply and ignore ROLE_GUARD_DISABLE."
+  shared_config_path:
+    type: str
+    default: ""
+    description: "Host-shared YAML (defaults to <hermes_root>/role-guard.yaml when present) so multi-profile setups do not drift."
+  worker_profiles:
+    type: list
+    default: ["orchestrator", "scout", "builder", "reviewer"]
+    description: "Profiles subject to role rules and the full worker control list."
+  operator_profiles:
+    type: list
+    default: ["default"]
+    description: "Operator profiles: only the always_enforced contract rules apply to them."
+  orchestrator_write_globs:
+    type: list
+    default: [".planning/**"]
+    description: "Relative globs the orchestrator may write."
+  scratch_roots:
+    type: list
+    default: ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]
+    description: "Static scratch roots; merged at runtime with $TMPDIR, <hermes_root>/cache, and $HERMES_KANBAN_WORKSPACE."
+  always_control_patterns:
+    type: list
+    default:
+      - "orchestration\\.json$"
+      - "orchestration\\.schema\\.json$"
+      - "orchestration-evidence(?:/|$)"
+      - "(?:^|/)(?:role-guard|worktree-gate)\\.yaml$"
+    description: "Contract files protected for every profile."
+  worker_control_patterns:
+    type: list
+    default:
+      - "(?:^|/)(?:plugins|hooks|scripts|skills|schemas|kanban)(?:/|$)"
+      - "(?:^|/)hermes-agent(?:/|$)"
+      - "(?:^|/)(?:SOUL\\.md|auth\\.json|\\.env)$"
+      - "(?:^|/)config\\.yaml$"
+      - "(?:^|/)bin(?:/|$)"
+    description: "Additional control-plane paths workers may not write (scratch and workspace paths are exempt)."
+  protected_control_code_patterns:
+    type: list
+    default:
+      - "(?:^|/)worktree_gate(?:/|$)"
+      - "(?:^|/)plugins/(?:role-guard|worktree-gate|flow-guard)(?:/|$)"
+      - "(?:^|/)scripts/orchestration_(?:control|guard)\\.py$"
+      - "(?:^|/)bin/(?:hermes-gate|orchestration-preflight)$"
+    description: "Guard/gate code, including installed packages."
+  protected_read_patterns:
+    type: list
+    default: []
+    description: "Extra read-blocking patterns (defense-in-depth only; always includes the configured evidence key path)."
+  protected_db_patterns:
+    type: list
+    default: ["(?:kanban|state)\\.db\\b", "HERMES_KANBAN_DB"]
+    description: "Board database patterns that may not be written directly."
+  guarded_env_patterns:
+    type: list
+    default: ["VERIFY_PRESETS_FILE", "FLOW_GUARD_DISABLE", "ROLE_GUARD_DISABLE", "HERMES_[A-Z_]+"]
+    description: "Env vars that may not be set or unset from a shell command."
+  operator_only_commands:
+    type: list
+    default: ["approve-merge"]
+    description: "Subcommands blocked for agent profiles on gate CLIs."
+  gated_title_prefixes:
+    type: list
+    default: ["Harvest:"]
+    description: "Single source of truth for task title prefixes blocked on kanban_create."
+  enforce_worktree_boundary:
+    type: bool
+    default: true
+    description: "Keep builder/reviewer writes and terminal workdir inside HERMES_KANBAN_WORKSPACE."
+  reviewer_allowed_runners:
+    type: dict
+    default:
+      hermes-gate: ["verify", "collect", "review-run"]
+      worktree_gate: ["verify", "collect", "review-run"]
+      hermes: ["gate"]
+      verify-preset: ["*"]
+      review-run: ["*"]
+    description: "Runner binary -> allowed subcommands for the reviewer profile (always enforced)."
+  role_overrides:
+    type: dict
+    default: {}
+    description: "Per-profile overrides: {mode: rw|readonly|docs_only, allow_push: bool}."

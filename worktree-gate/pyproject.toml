@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-worktree-gate"
+version = "0.2.0"
+description = "Worktree isolation, flock-serialized verification and signed review receipts for Hermes"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+hermes-gate = "worktree_gate.cli:main"
+
+[tool.setuptools]
+packages = ["worktree_gate"]

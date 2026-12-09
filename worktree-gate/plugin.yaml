@@ -1,0 +1,59 @@
+name: worktree-gate
+label: Worktree & Verification Gate
+version: 0.2.0
+manifest_version: 2
+api_version: 1
+license: MIT
+homepage: https://github.com/snailb/hermes-interlock/tree/main/worktree-gate
+author: snailb
+description: >
+  Deterministic worktree preparation, flock-serialized preset verification,
+  HMAC-SHA256 review receipts, and human-only TTY merge attestation.
+  Disclosure: runs shell commands declared in the host-owned orchestration.json
+  (and, only when allow_repo_overlay is enabled, command/workdir/timeout from a
+  repo overlay at the base commit); creates and removes git worktrees under the
+  board repo; writes verification logs and HMAC-SHA256 receipts into a host-wide
+  state directory; prompts on /dev/tty for merge attestation.
+kind: standalone
+requires_hermes: ">=0.23.6"
+tags: [kanban, worktree, verification, attestation]
+provides_tools: []
+provides_hooks: []
+optional_env:
+  - HERMES_GATE_EVIDENCE_KEY_FILE
+  - HERMES_GATE_STATE_DIR
+  - HERMES_KANBAN_BOARD
+
+config_schema:
+  lock_timeout_seconds:
+    type: int
+    default: 600
+    description: "Max wait (seconds) for the host-wide verification lock."
+  cmd_timeout_seconds:
+    type: int
+    default: 900
+    description: "Default hard timeout (seconds) per preset execution."
+  allow_repo_overlay:
+    type: bool
+    default: false
+    description: "Opt in to `<base_ref>:.hermes/presets/<board>.json`, restricted to command/workdir/timeout_seconds."
+  evidence_key_file:
+    type: str
+    default: ""
+    description: "Path to a mode-0600, >=32 byte HMAC key outside repos and workspaces (see `hermes gate keygen`)."
+  state_dir:
+    type: str
+    default: ""
+    description: "Shared cross-profile directory for the verify lock and receipts (default <hermes_root>/worktree-gate; deliberately not profile-scoped)."
+  extra_safe_env:
+    type: list
+    default: []
+    description: "Additional non-secret env var names passed through to presets."
+  require_signed_receipts:
+    type: bool
+    default: true
+    description: "Require a valid HMAC receipt when collecting review evidence."
+  tty_approval_timeout_seconds:
+    type: int
+    default: 120
+    description: "Timeout for the human operator nonce on /dev/tty during approve-merge."

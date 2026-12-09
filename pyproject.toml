@@ -1,0 +1,16 @@
+# Dev/test configuration for the monorepo. No [project] table on purpose:
+# each plugin declares its own packaging (worktree-gate/pyproject.toml), and a
+# root project would make the Hermes plugin manager treat this repo as a
+# Python package owner.
+
+[tool.pytest.ini_options]
+testpaths = ["role-guard/tests", "worktree-gate/tests", "batch-integrate/tests", "kanban-ops/tests"]
+addopts = "-q"
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]

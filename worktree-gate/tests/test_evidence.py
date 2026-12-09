@@ -1,0 +1,62 @@
+import os
+import stat
+
+import pytest
+
+from worktree_gate import evidence
+from worktree_gate.errors import ContractError
+
+
+def test_keygen_is_private_and_never_overwrites(tmp_path):
+    path = evidence.keygen(tmp_path / "receipt.key")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert len(path.read_bytes()) >= evidence.KEY_MIN_BYTES
+    with pytest.raises(ContractError) as exc:
+        evidence.keygen(path)
+    assert exc.value.code == "RECEIPT_KEY_UNAVAILABLE"
+    evidence.keygen(path, force=True)
+
+
+def test_validate_key_rejects_unsafe_keys(tmp_path):
+    loose = tmp_path / "loose.key"
+    loose.write_bytes(b"k" * 40)
+    os.chmod(loose, 0o644)
+    with pytest.raises(ContractError):
+        evidence.validate_key(loose)
+
+    short = tmp_path / "short.key"
+    short.write_bytes(b"k" * 8)
+    os.chmod(short, 0o600)
+    with pytest.raises(ContractError):
+        evidence.validate_key(short)
+
+    real = evidence.keygen(tmp_path / "real.key")
+    link = tmp_path / "link.key"
+    link.symlink_to(real)
+    with pytest.raises(ContractError):
+        evidence.validate_key(link)
+
+
+def test_validate_key_rejects_inside_workspace(tmp_path):
+    key = evidence.keygen(tmp_path / "ws" / "receipt.key")
+    with pytest.raises(ContractError):
+        evidence.validate_key(key, forbidden_roots=(tmp_path / "ws",))
+
+
+def test_sign_and_verify_roundtrip(tmp_path):
+    key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
+    receipt = evidence.build_receipt(board="demo", task="t1", head="a" * 40, preset="unit",
+                                     exit_code=0, started=1.0, ended=2.0, runner="builder")
+    signature = evidence.sign(key, receipt)
+    assert evidence.verify(key, receipt, signature)
+    tampered = dict(receipt, exit_code=1)
+    assert not evidence.verify(key, tampered, signature)
+
+
+def test_receipt_roundtrip(tmp_path):
+    key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
+    receipt = evidence.build_receipt(board="demo", task="t1", head="b" * 40, preset="unit",
+                                     exit_code=0, started=1.0, ended=2.0, runner="builder")
+    path = evidence.write_receipt(tmp_path / "receipts", "demo", "t1", receipt, evidence.sign(key, receipt))
+    stored, signature = evidence.read_receipt(path)
+    assert evidence.verify(key, stored, signature)

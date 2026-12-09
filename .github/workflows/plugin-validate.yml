@@ -1,0 +1,26 @@
+name: plugin-validate
+
+# Catalog admission gate. Installs hermes-agent at the pinned tag so the
+# validator matches the API generation the manifests declare.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        subdir: [role-guard, worktree-gate, batch-integrate, kanban-ops]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install "git+https://github.com/NousResearch/hermes-agent@v0.23.6"
+      - run: hermes plugins validate ./${{ matrix.subdir }}
+      - run: hermes plugins doctor ./${{ matrix.subdir }}

@@ -1,0 +1,37 @@
+"""Contract error taxonomy shared by every worktree-gate command."""
+
+from __future__ import annotations
+
+from typing import Final
+
+ERROR_TABLE: Final[dict[str, str]] = {
+    "MANIFEST_MISSING": "No orchestration.json for this board.",
+    "MANIFEST_INVALID": "orchestration.json failed schema validation.",
+    "MANIFEST_UNSUPPORTED_VERSION": "schema_version is not supported by this build.",
+    "PRESET_UNKNOWN": "Preset name is not declared by the board manifest.",
+    "PRESET_CONFLICT": "Preset name exists in both the host manifest and the repo overlay.",
+    "OVERLAY_FORBIDDEN": "Repo overlay may only set command, workdir and timeout_seconds.",
+    "WORKTREE_MISSING": "Task worktree does not exist.",
+    "WORKTREE_DIRTY": "Task worktree has uncommitted changes.",
+    "PREDECESSOR_DIVERGED": "Base moved past the recorded start commit.",
+    "WORKTREE_INTERRUPTED": "Worktree exists without a matching task record.",
+    "RECEIPT_KEY_UNAVAILABLE": "No usable HMAC key is configured.",
+    "RECEIPT_INVALID": "Receipt signature or payload does not verify.",
+    "LOCK_TIMEOUT": "Timed out waiting for the verification lock.",
+    "COMMAND_TIMEOUT": "Preset command exceeded its timeout.",
+    "TITLE_GATED": "Task title is operator-only.",
+    "NOT_IMPLEMENTED": "This subcommand is not implemented in this build.",
+}
+
+
+class ContractError(Exception):
+    """A refused operation with a stable machine-readable code."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        self.detail = detail
+        message = ERROR_TABLE.get(code, code)
+        super().__init__(f"{code}: {message}" + (f" ({detail})" if detail else ""))
+
+    def as_dict(self) -> dict[str, str]:
+        return {"code": self.code, "message": ERROR_TABLE.get(self.code, self.code), "detail": self.detail}
