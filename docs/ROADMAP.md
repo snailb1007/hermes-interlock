@@ -1,0 +1,102 @@
+# Roadmap
+
+Milestones are ordered so each one is independently useful and independently
+releasable. A milestone is done only when its acceptance criteria are met by a
+command someone can re-run.
+
+Current state: see [STATUS.md](STATUS.md). M0 is complete.
+
+## M0 — Repository ready to develop (done)
+
+- [x] Monorepo layout, LICENSE (MIT), README with disclosure + threat model
+- [x] `pyproject.toml` lint/test config, CI matrix (ubuntu + macos, py3.11/3.13)
+- [x] `plugin-validate` workflow pinned to `hermes-agent@v0.23.6`
+- [x] `make check` / `make validate` green, 47 tests
+- [x] CONTRIBUTING.md, docs/STATUS.md, docs/ROADMAP.md, PR template
+
+## M1 — `role-guard` becomes host-agnostic
+
+The blocker for anyone but the original author: role identity is literal profile
+names inside the rule engine, and an unknown profile silently gets write access.
+
+Scope:
+
+1. Add a `roles` config block mapping a role to the profiles that carry it and
+   the mode that role implies (`rw`, `readonly`, `docs_only`), i.e.
+   `roles: {builder: {profiles: [..], mode: rw}, reviewer: {…}, scout: {…},
+   orchestrator: {…}}`.
+2. Resolve the role once per call (`role_of(profile)`), then branch on the role,
+   never on the profile name. Remove every `profile == "builder"`-style literal.
+3. Fail closed: when `worker_profiles` is non-empty and a profile is not mapped
+   to any role, deny with a dedicated code (`UNMAPPED_PROFILE`) instead of
+   defaulting to `rw`. Operator profiles keep only the `always_enforced` tier.
+4. Keep `role_overrides` for per-profile tightening (never for widening).
+
+Acceptance criteria:
+
+- [ ] `grep -n '"builder"\|"reviewer"\|"scout"\|"orchestrator"' role-guard/policy.py`
+      returns no comparisons against a profile name.
+- [ ] Test: profile named `coder` with no role mapping is denied on the first
+      write attempt, with code `UNMAPPED_PROFILE`.
+- [ ] Test: mapping `reviewer` to a profile named `checker` produces `readonly`
+      behaviour (deny `write_file`, allow read tools).
+- [ ] Test: operator profile is unaffected by role mapping (only
+      `always_enforced` applies).
+- [ ] `make check` and `make validate` green.
+
+## M2 — `worktree-gate` completes its command surface
+
+Order by dependency, not by command list:
+
+1. `manifest.py` v2 schema + `overlay.v2.schema.json`, `PRESET_CONFLICT`, v1
+   compatibility (normalize in memory), default materialization in Python.
+2. `prepare` / `heal` — worktree materialize and repair from the manifest.
+3. `verify` hardening — `fcntl.flock` build queue, `SAFE_ENV` filter,
+   `start_new_session=True` + `killpg`, log capture, `lock_free`,
+   `timeout_seconds`, `cleanup_hooks`.
+4. `collect` + `review-run` — signed receipts across profiles, review harness
+   port, no profile-scoped state dir.
+5. `approve-merge` / `harvest-check` — operator TTY nonce attestation, refuse
+   when `HERMES_KANBAN_TASK` is set.
+6. `migrate-presets`, `reclaim`.
+
+Acceptance criteria:
+
+- [ ] No command returns `NOT_IMPLEMENTED`.
+- [ ] Two profiles verifying the same board serialize on one lock and produce
+      two valid receipts (test).
+- [ ] Overlay with `env_by_profile` is rejected; conflicting preset yields
+      `PRESET_CONFLICT` (tests).
+- [ ] A verdict cannot be signed outside the verification process (test).
+- [ ] `make check` green on ubuntu and macos in CI (first real CI run).
+
+## M3 — `batch-integrate`
+
+- [ ] `runner.py`: merge card branches in an ephemeral `tempfile.mkdtemp`
+      worktree, run the verification preset, clean up.
+- [ ] `pr_metadata.py`: conventional title + factual body derived from commits.
+- [ ] `pr_check.py`: pre-push / pre-review lint of title and body contract.
+- [ ] No `gh` call without an explicit flag; PR creation is opt-in.
+
+## M4 — `kanban-ops`
+
+- [ ] `board_stats.py`: read-only SQLite snapshot (`mode=ro`, `query_only=ON`).
+- [ ] `observer.py`: read-only stall/symptom detection with dedupe. No repair
+      path — the local auto-recovery is intentionally not shipped.
+- [ ] `scaffold.py` + `templates/`: generic orchestrator/builder/reviewer/scout
+      `SOUL.md` and config fragments with no project-specific content.
+- [ ] Bundled skills registered through `ctx.register_skill()`.
+
+## M5 — Release
+
+- [ ] Remote repository, `main` protected, PR required.
+- [ ] Tagged release per module, versioned in `plugin.yaml`.
+- [ ] Catalog entry per module with pinned 40-hex `sha`, `capabilities` block
+      matching reality, and a disclosure paragraph.
+- [ ] README install lines point at the real owner.
+
+## Deliberately out of scope
+
+`gsd-core` bridging, memory-hub (`qmd` / `tdai-memory`), and the personal
+benchmark scripts stay in the author's own setup. They are not orchestration
+common; they interact with `kanban-ops` through a target repo's `AGENTS.md`.

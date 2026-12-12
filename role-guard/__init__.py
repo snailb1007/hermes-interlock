@@ -8,8 +8,9 @@ per-profile role policy and can be disabled with ``ROLE_GUARD_DISABLE``.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 try:  # package import when loaded by the plugin loader
     from .policy import Config, Decision, Policy, hermes_root
@@ -91,7 +92,9 @@ def build_policy(ctx: Any = None, env: Mapping[str, str] | None = None) -> Polic
 def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> dict[str, str] | None:
     if _policy is None:  # pragma: no cover - register() always runs first
         return None
-    decision: Decision = _policy.evaluate(tool_name, args if isinstance(args, dict) else {}, profile_name(), env=os.environ)
+    decision: Decision = _policy.evaluate(
+        tool_name, args if isinstance(args, dict) else {}, profile_name(), env=os.environ
+    )
     if decision.allowed:
         return None
     return {"action": "block", "message": f"role-guard ({profile_name()}): [{decision.code}] {decision.reason}"}

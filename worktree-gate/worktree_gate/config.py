@@ -8,9 +8,10 @@ Everything here resolves to one host-wide directory instead.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 SHARED_CONFIG_NAME = "worktree-gate.yaml"
 STATE_DIR_NAME = "worktree-gate"
@@ -71,8 +72,9 @@ class Settings:
         return self.state_dir / "logs"
 
 
-def resolve_state_dir(env: Mapping[str, str] | None = None, shared: Mapping[str, Any] | None = None,
-                      root: Path | None = None) -> Path:
+def resolve_state_dir(
+    env: Mapping[str, str] | None = None, shared: Mapping[str, Any] | None = None, root: Path | None = None
+) -> Path:
     """``HERMES_GATE_STATE_DIR`` > shared ``state_dir`` > ``<hermes_root>/worktree-gate``.
 
     Deliberately *not* under ``cache/``: that directory is a worker scratch root,

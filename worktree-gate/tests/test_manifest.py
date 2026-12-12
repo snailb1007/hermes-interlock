@@ -1,7 +1,6 @@
 import json
 
 import pytest
-
 from worktree_gate import manifest
 from worktree_gate.errors import ContractError
 
@@ -37,7 +36,10 @@ def test_schema_v1_still_loads(tmp_path):
     data = base()
     data["schema_version"] = 1
     data["presets"]["unit"]["env_by_profile"] = {
-        "orchestrator": [], "builder": [], "reviewer": [], "scout": [],
+        "orchestrator": [],
+        "builder": [],
+        "reviewer": [],
+        "scout": [],
     }
     loaded = manifest.load_manifest(write(tmp_path, data))
     assert loaded.schema_version == 2
@@ -45,8 +47,7 @@ def test_schema_v1_still_loads(tmp_path):
 
 
 def test_overlay_adds_preset(tmp_path):
-    loaded = manifest.load_manifest(write(tmp_path, base()),
-                                    overlay={"presets": {"lint": {"command": "ruff check ."}}})
+    loaded = manifest.load_manifest(write(tmp_path, base()), overlay={"presets": {"lint": {"command": "ruff check ."}}})
     assert loaded.presets["lint"].source == "overlay"
     assert loaded.overlay_used is True
 
@@ -57,11 +58,14 @@ def test_overlay_name_conflict_fails_closed(tmp_path):
     assert exc.value.code == "PRESET_CONFLICT"
 
 
-@pytest.mark.parametrize("forbidden", [
-    {"command": "x", "env_by_profile": {"builder": ["GH_TOKEN"]}},
-    {"command": "x", "cleanup_hooks": ["rm -rf /"]},
-    {"command": "x", "lock_free": True},
-])
+@pytest.mark.parametrize(
+    "forbidden",
+    [
+        {"command": "x", "env_by_profile": {"builder": ["GH_TOKEN"]}},
+        {"command": "x", "cleanup_hooks": ["rm -rf /"]},
+        {"command": "x", "lock_free": True},
+    ],
+)
 def test_overlay_cannot_escalate(tmp_path, forbidden):
     with pytest.raises(ContractError) as exc:
         manifest.load_manifest(write(tmp_path, base()), overlay={"presets": {"extra": forbidden}})

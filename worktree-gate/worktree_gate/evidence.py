@@ -14,8 +14,9 @@ import os
 import secrets
 import stat
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .errors import ContractError
 
@@ -73,8 +74,9 @@ def verify(key: bytes, payload: Mapping[str, Any], signature: str) -> bool:
     return hmac.compare_digest(sign(key, payload), signature.strip().lower())
 
 
-def build_receipt(*, board: str, task: str, head: str, preset: str, exit_code: int,
-                  started: float, ended: float, runner: str) -> dict[str, Any]:
+def build_receipt(
+    *, board: str, task: str, head: str, preset: str, exit_code: int, started: float, ended: float, runner: str
+) -> dict[str, Any]:
     return {
         "board": board,
         "task": task,

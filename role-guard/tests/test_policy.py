@@ -1,7 +1,4 @@
-import os
-
 import pytest
-
 from policy import Config, Policy
 
 
@@ -44,10 +41,15 @@ def test_env_override_blocked(host):
 
 def test_kill_switch_does_not_skip_tier_one(host):
     pol = make_policy(host)
-    assert pol.evaluate("terminal", {"command": "git push origin main"}, "builder",
-                        env={"ROLE_GUARD_DISABLE": "1"}).allowed
-    assert pol.evaluate("terminal", {"command": "hermes-gate approve-merge --task t"}, "builder",
-                        env={"ROLE_GUARD_DISABLE": "1"}).code == "OPERATOR_ACTION"
+    assert pol.evaluate(
+        "terminal", {"command": "git push origin main"}, "builder", env={"ROLE_GUARD_DISABLE": "1"}
+    ).allowed
+    assert (
+        pol.evaluate(
+            "terminal", {"command": "hermes-gate approve-merge --task t"}, "builder", env={"ROLE_GUARD_DISABLE": "1"}
+        ).code
+        == "OPERATOR_ACTION"
+    )
 
 
 def test_contract_and_shared_config_are_protected(host):
@@ -75,7 +77,8 @@ def test_operator_profile_can_edit_hermes_tree(host):
     root, _, _ = host
     pol = make_policy(host)
     assert pol.evaluate("write_file", {"path": str(root / "skills" / "s" / "SKILL.md")}, "default").allowed
-    assert pol.evaluate("write_file", {"path": str(root / "kanban/boards/demo/orchestration.json")}, "default").code == "CONTROL_WRITE"
+    manifest = str(root / "kanban/boards/demo/orchestration.json")
+    assert pol.evaluate("write_file", {"path": manifest}, "default").code == "CONTROL_WRITE"
 
 
 def test_orchestrator_is_docs_only(host, tmp_path, monkeypatch):

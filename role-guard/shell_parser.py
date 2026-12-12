@@ -189,7 +189,7 @@ def copy_destination(tokens: list[str]) -> list[str]:
     rest = tokens[1:]
     for idx, token in enumerate(rest):
         if token in ("-t", "--target-directory"):
-            return rest[idx + 1: idx + 2]
+            return rest[idx + 1 : idx + 2]
         if token.startswith("--target-directory="):
             return [token.split("=", 1)[1]]
         if token.startswith("-t") and not token.startswith("--") and len(token) > 2:
@@ -227,7 +227,7 @@ def env_mutations(segment: str) -> list[str]:
     if i >= len(tokens):
         return names
     binary = os.path.basename(tokens[i])
-    rest = tokens[i + 1:]
+    rest = tokens[i + 1 :]
     if binary == "export":
         for token in rest:
             match = _ASSIGN.match(token)

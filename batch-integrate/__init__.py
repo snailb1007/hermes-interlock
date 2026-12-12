@@ -8,7 +8,8 @@ message rather than pretending to run.
 from __future__ import annotations
 
 import argparse
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 COMMANDS = ("run", "pr-metadata", "pr-check")
 

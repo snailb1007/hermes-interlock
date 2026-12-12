@@ -9,11 +9,11 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
 
 from . import config, evidence, manifest
-from .errors import ERROR_TABLE, ContractError
+from .errors import ContractError
 
 BOARDS_SUBDIR = ("kanban", "boards")
 
@@ -48,8 +48,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     root = config.hermes_root()
     settings = config.load_settings(root=root)
     print(f"hermes_root       {root}")
-    print(f"shared_config     {config.shared_config_path(root)}"
-          f"{'' if config.shared_config_path(root).is_file() else ' (absent)'}")
+    print(
+        f"shared_config     {config.shared_config_path(root)}"
+        f"{'' if config.shared_config_path(root).is_file() else ' (absent)'}"
+    )
     print(f"state_dir         {settings.state_dir}")
     print(f"lock              {settings.lock_path}")
     print(f"receipts          {settings.receipts_dir}")
@@ -66,13 +68,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if board:
         try:
             loaded = load_board(board, settings, root)
-            print(f"manifest          {manifest_path(board, root)} (v{loaded.schema_version}, "
-                  f"{len(loaded.presets)} presets)")
+            print(
+                f"manifest          {manifest_path(board, root)} (v{loaded.schema_version}, "
+                f"{len(loaded.presets)} presets)"
+            )
         except ContractError as exc:
             print(f"manifest          {exc}")
-    print("hermes-gate       " + ("on PATH" if any(
-        (Path(p) / "hermes-gate").exists() for p in os.environ.get("PATH", "").split(os.pathsep) if p
-    ) else "not on PATH"))
+    print(
+        "hermes-gate       "
+        + (
+            "on PATH"
+            if any((Path(p) / "hermes-gate").exists() for p in os.environ.get("PATH", "").split(os.pathsep) if p)
+            else "not on PATH"
+        )
+    )
     return 0
 
 

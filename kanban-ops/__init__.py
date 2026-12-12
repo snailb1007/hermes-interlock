@@ -8,7 +8,8 @@ changes stay with a human or with `worktree-gate heal`.
 from __future__ import annotations
 
 import argparse
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 COMMANDS = ("observe", "init")
 

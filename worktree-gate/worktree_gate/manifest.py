@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from .errors import ContractError
 
@@ -64,12 +65,16 @@ def _validate_preset(name: str, body: Mapping[str, Any], *, overlay: bool) -> No
     _require(isinstance(command, str) and command.strip() != "", "MANIFEST_INVALID", f"preset {name!r} command")
     workdir = body.get("workdir")
     if workdir is not None:
-        _require(isinstance(workdir, str) and bool(RELATIVE_PATH.match(workdir)), "MANIFEST_INVALID",
-                 f"preset {name!r} workdir must be relative without '..'")
+        _require(
+            isinstance(workdir, str) and bool(RELATIVE_PATH.match(workdir)),
+            "MANIFEST_INVALID",
+            f"preset {name!r} workdir must be relative without '..'",
+        )
     timeout = body.get("timeout_seconds")
     if timeout is not None:
-        _require(isinstance(timeout, int) and 10 <= timeout <= 7200, "MANIFEST_INVALID",
-                 f"preset {name!r} timeout_seconds")
+        _require(
+            isinstance(timeout, int) and 10 <= timeout <= 7200, "MANIFEST_INVALID", f"preset {name!r} timeout_seconds"
+        )
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -88,7 +93,9 @@ def load_overlay(repo_root: Path, base_ref: str, board: str) -> dict[str, Any] |
     spec = f"{base_ref}:.hermes/presets/{board}.json"
     proc = subprocess.run(
         ["git", "-C", str(repo_root), "show", spec],
-        capture_output=True, text=True, check=False,
+        capture_output=True,
+        text=True,
+        check=False,
     )
     if proc.returncode != 0:
         return None

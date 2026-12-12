@@ -15,9 +15,10 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 try:  # package import when loaded as a plugin
     from . import shell_parser as sh
@@ -29,8 +30,20 @@ READ_TOOLS = frozenset({"read_file", "search_files"})
 WRITE_TOOLS = frozenset({"write_file", "patch", "edit_file", "create_file", "apply_patch"})
 READ_ONLY_GIT = frozenset(
     {
-        "status", "diff", "log", "show", "rev-parse", "ls-files", "cat-file", "describe",
-        "blame", "shortlog", "merge-base", "count-objects", "name-rev", "whatchanged",
+        "status",
+        "diff",
+        "log",
+        "show",
+        "rev-parse",
+        "ls-files",
+        "cat-file",
+        "describe",
+        "blame",
+        "shortlog",
+        "merge-base",
+        "count-objects",
+        "name-rev",
+        "whatchanged",
     }
 )
 GATE_BINARIES = frozenset(
@@ -112,7 +125,7 @@ class Config:
     role_overrides: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any] | None) -> "Config":
+    def from_mapping(cls, data: Mapping[str, Any] | None) -> Config:
         """Build a config from a settings mapping, ignoring unknown keys."""
         cfg = cls()
         if not data:
@@ -232,9 +245,7 @@ class Policy:
                             "OPERATOR_ACTION",
                             f"{gated!r} is operator-only; agent profiles (including {profile}) may not run it.",
                         )
-        if tool_name == "terminal" and "approve-merge" in command and any(
-            name in command for name in GATE_BINARIES
-        ):
+        if tool_name == "terminal" and "approve-merge" in command and any(name in command for name in GATE_BINARIES):
             return _deny("OPERATOR_ACTION", "approve-merge requires human attestation on /dev/tty.")
 
         for segment in sh.segments(command):
@@ -331,7 +342,8 @@ class Policy:
                 for path in paths:
                     rel = os.path.relpath(path, args.get("workdir") or os.getcwd())
                     if not any(fnmatch.fnmatch(rel, glob) for glob in self.config.orchestrator_write_globs):
-                        return _deny("DOCS_ONLY", f"{profile} may only write {list(self.config.orchestrator_write_globs)}, not {rel}.")
+                        allowed = list(self.config.orchestrator_write_globs)
+                        return _deny("DOCS_ONLY", f"{profile} may only write {allowed}, not {rel}.")
             if profile == "scout":
                 for path in paths:
                     if not self.in_scratch(path):

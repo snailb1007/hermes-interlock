@@ -2,7 +2,6 @@ import os
 import stat
 
 import pytest
-
 from worktree_gate import evidence
 from worktree_gate.errors import ContractError
 
@@ -45,8 +44,9 @@ def test_validate_key_rejects_inside_workspace(tmp_path):
 
 def test_sign_and_verify_roundtrip(tmp_path):
     key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
-    receipt = evidence.build_receipt(board="demo", task="t1", head="a" * 40, preset="unit",
-                                     exit_code=0, started=1.0, ended=2.0, runner="builder")
+    receipt = evidence.build_receipt(
+        board="demo", task="t1", head="a" * 40, preset="unit", exit_code=0, started=1.0, ended=2.0, runner="builder"
+    )
     signature = evidence.sign(key, receipt)
     assert evidence.verify(key, receipt, signature)
     tampered = dict(receipt, exit_code=1)
@@ -55,8 +55,9 @@ def test_sign_and_verify_roundtrip(tmp_path):
 
 def test_receipt_roundtrip(tmp_path):
     key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
-    receipt = evidence.build_receipt(board="demo", task="t1", head="b" * 40, preset="unit",
-                                     exit_code=0, started=1.0, ended=2.0, runner="builder")
+    receipt = evidence.build_receipt(
+        board="demo", task="t1", head="b" * 40, preset="unit", exit_code=0, started=1.0, ended=2.0, runner="builder"
+    )
     path = evidence.write_receipt(tmp_path / "receipts", "demo", "t1", receipt, evidence.sign(key, receipt))
     stored, signature = evidence.read_receipt(path)
     assert evidence.verify(key, stored, signature)

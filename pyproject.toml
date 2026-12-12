@@ -9,7 +9,9 @@ addopts = "-q"
 filterwarnings = ["error::DeprecationWarning"]
 
 [tool.ruff]
-line-length = 100
+# 120 keeps the guard/validator rule tables readable one-rule-per-line; the
+# plugin manifests and CLI help strings already assume this width.
+line-length = 120
 target-version = "py311"
 
 [tool.ruff.lint]
