@@ -19,6 +19,9 @@ Current state: see [STATUS.md](STATUS.md). M0 is complete.
 The blocker for anyone but the original author: role identity is literal profile
 names inside the rule engine, and an unknown profile silently gets write access.
 
+Design decisions, host constraints, and their primary sources:
+[docs/research/001-role-policy-model.md](research/001-role-policy-model.md).
+
 Scope:
 
 1. Add a `roles` config block mapping a role to the profiles that carry it and
