@@ -15,3 +15,6 @@ hermes-gate = "worktree_gate.cli:main"
 
 [tool.setuptools]
 packages = ["worktree_gate"]
+
+[tool.setuptools.package-data]
+worktree_gate = ["schema/*.json"]

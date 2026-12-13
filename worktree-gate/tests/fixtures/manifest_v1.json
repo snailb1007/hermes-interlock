@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "board_slug": "demo",
+  "repo_root": "/tmp/demo-repo",
+  "base_ref": "refs/heads/dev",
+  "presets": {
+    "unit": {
+      "command": "pytest -q",
+      "env_by_profile": {
+        "builder": [],
+        "reviewer": []
+      }
+    },
+    "lint": {
+      "command": "ruff check .",
+      "workdir": "worktree-gate",
+      "timeout_seconds": 120
+    }
+  }
+}

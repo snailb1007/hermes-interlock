@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/snailb/hermes-interlock/worktree-gate/schema/orchestration.v2.schema.json",
+  "title": "orchestration.json v2",
+  "description": "Host-owned board manifest. A v1 file is normalized to this shape in memory; migration is a separate, explicit command.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "board_slug", "repo_root", "base_ref", "presets"],
+  "properties": {
+    "schema_version": {
+      "description": "1 is accepted and normalized in memory to 2.",
+      "enum": [1, 2]
+    },
+    "board_slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    },
+    "repo_root": {
+      "description": "Absolute path of the primary checkout; reported as main.path.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^/"
+    },
+    "base_ref": {
+      "type": "string",
+      "pattern": "^refs/"
+    },
+    "project_id": {
+      "type": "string"
+    },
+    "worktree_dir": {
+      "description": "Relative directory holding task worktrees.",
+      "type": "string",
+      "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$)).+$"
+    },
+    "branch_prefix": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\.\\.).+$"
+    },
+    "integrate": {
+      "description": "Free-form integration settings, passed through unchanged.",
+      "type": "object"
+    },
+    "presets": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[a-z0-9][a-z0-9-]*$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/preset"
+      }
+    }
+  },
+  "$defs": {
+    "preset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command"],
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workdir": {
+          "description": "Relative subdirectory the command runs in.",
+          "type": "string",
+          "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$)).+$"
+        },
+        "timeout_seconds": {
+          "description": "0 means the host default.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 7200
+        },
+        "lock_free": {
+          "description": "Host-only serial flag: allow concurrent runs.",
+          "type": "boolean"
+        },
+        "cleanup_hooks": {
+          "description": "Host-only: commands run after the preset.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "env_by_profile": {
+          "description": "Host-only: environment names exposed to each profile.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "skip_names": {
+          "description": "Presets this run must skip; sorted, deduplicated, must be declared.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          }
+        },
+        "fail_fast": {
+          "description": "Stop at the first failing preset.",
+          "type": "boolean"
+        },
+        "max_attempts": {
+          "description": "Attempts per run.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    }
+  }
+}

@@ -1,12 +1,15 @@
 import json
+from pathlib import Path
 
 import pytest
 from worktree_gate import manifest
 from worktree_gate.errors import ContractError
 
+FIXTURES = Path(__file__).parent / "fixtures"
 
-def write(tmp_path, data):
-    path = tmp_path / "orchestration.json"
+
+def write(tmp_path, data, name="orchestration.json"):
+    path = tmp_path / name
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
 
@@ -21,6 +24,10 @@ def base(**extra):
     }
     data.update(extra)
     return data
+
+
+def load(tmp_path, **extra):
+    return manifest.load_manifest(write(tmp_path, base(**extra)))
 
 
 def test_defaults_are_materialized(tmp_path):
@@ -93,3 +100,201 @@ def test_unsupported_version_rejected(tmp_path):
 def test_timeout_bounds(tmp_path):
     with pytest.raises(ContractError):
         manifest.load_manifest(write(tmp_path, base(presets={"u": {"command": "x", "timeout_seconds": 5}})))
+
+
+def test_v1_and_v2_fixtures_normalize_identically():
+    v1 = manifest.load_manifest(FIXTURES / "manifest_v1.json")
+    v2 = manifest.load_manifest(FIXTURES / "manifest_v2.json")
+    assert v1.schema_version == v2.schema_version == 2
+    assert v1.to_dict() == v2.to_dict()
+
+
+@pytest.mark.parametrize("bad", ["", "/abs/", "../escape", "wt/../escape"])
+def test_branch_prefix_rejected(tmp_path, bad):
+    with pytest.raises(ContractError) as exc:
+        manifest.load_manifest(write(tmp_path, base(branch_prefix=bad)))
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+def test_v1_manifest_is_not_rewritten_on_disk(tmp_path):
+    path = write(tmp_path, {**base(), "schema_version": 1})
+    before = path.read_bytes()
+    manifest.load_manifest(path)
+    assert path.read_bytes() == before
+    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 1
+
+
+def test_materialized_main_emits_path_only(tmp_path):
+    out = load(tmp_path).to_dict()
+    assert set(out) == manifest.HOST_KEYS | {"main"}
+    assert set(out["main"]) == {"path"}
+    assert out["main"]["path"] == "/tmp/demo-repo"
+    for body in out["presets"].values():
+        assert set(body) == manifest.HOST_PRESET_KEYS
+        assert "serial" not in body
+
+
+def test_overlay_never_loosens_serial_flags(tmp_path):
+    loaded = manifest.load_manifest(
+        write(tmp_path, base(presets={"unit": {"command": "x", "lock_free": True}})),
+        overlay={"presets": {"lint": {"command": "ruff check ."}}},
+    )
+    assert loaded.presets["unit"].serial is False
+    assert loaded.presets["lint"].serial is True
+
+
+def test_docstring_lists_v2_keys_and_merge_order():
+    doc = manifest.__doc__ or ""
+    for key in sorted(manifest.HOST_KEYS | manifest.HOST_PRESET_KEYS | {"main"}):
+        assert key in doc, key
+    assert "Merge order" in doc
+
+
+@pytest.mark.parametrize(
+    ("extra", "key"),
+    [
+        ({"tests": []}, "tests"),
+        ({"presets": {"unit": {"command": "x", "commandd": "y"}}}, "commandd"),
+    ],
+)
+def test_unknown_host_key_is_named(tmp_path, extra, key):
+    with pytest.raises(ContractError) as exc:
+        manifest.load_manifest(write(tmp_path, base(**extra)))
+    assert exc.value.code == "MANIFEST_UNKNOWN_KEY"
+    assert key in exc.value.detail
+
+
+def test_unknown_overlay_key_is_named(tmp_path):
+    with pytest.raises(ContractError) as exc:
+        manifest.load_manifest(write(tmp_path, base()), overlay={"presets": {"extra": {"command": "x"}}, "checks": {}})
+    assert exc.value.code == "MANIFEST_UNKNOWN_KEY"
+    assert "checks" in exc.value.detail
+
+
+def test_overlay_requires_the_presets_key(tmp_path):
+    with pytest.raises(ContractError) as exc:
+        manifest.load_manifest(write(tmp_path, base()), overlay={"unit": {"command": "x"}})
+    assert exc.value.code == "MANIFEST_UNKNOWN_KEY"
+    assert "unit" in exc.value.detail
+
+
+def test_preset_conflict_names_both_sources(tmp_path):
+    path = write(tmp_path, base())
+    with pytest.raises(ContractError) as exc:
+        manifest.load_manifest(path, overlay={"presets": {"unit": {"command": "false"}}})
+    assert exc.value.code == "PRESET_CONFLICT"
+    assert "orchestration.json" in exc.value.detail
+    assert "overlay" in exc.value.detail
+
+
+def test_preset_conflict_reports_the_overlay_spec(tmp_path):
+    overlay = manifest.Overlay(data={"presets": {"unit": {"command": "false"}}}, source="dev:.hermes/presets/demo.json")
+    path = write(tmp_path, base())
+    with pytest.raises(ContractError) as exc:
+        manifest.load_manifest(path, overlay=overlay)
+    assert exc.value.code == "PRESET_CONFLICT"
+    assert "dev:.hermes/presets/demo.json" in exc.value.detail
+    assert str(path) in exc.value.detail
+
+
+def test_skip_names_are_sorted_and_deduped(tmp_path):
+    loaded = load(
+        tmp_path,
+        presets={
+            "a": {"command": "x", "skip_names": ["c", "b", "b"]},
+            "b": {"command": "x"},
+            "c": {"command": "x"},
+        },
+    )
+    assert loaded.presets["a"].skip_names == ("b", "c")
+
+
+def test_skip_names_must_name_a_declared_preset(tmp_path):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, presets={"a": {"command": "x", "skip_names": ["ghost"]}})
+    assert exc.value.code == "PRESET_UNKNOWN"
+    assert "ghost" in exc.value.detail
+
+
+def test_skip_names_cannot_skip_itself(tmp_path):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, presets={"a": {"command": "x", "skip_names": ["a"]}})
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+def test_skip_names_may_reference_an_overlay_preset(tmp_path):
+    loaded = manifest.load_manifest(
+        write(tmp_path, base(presets={"unit": {"command": "x", "skip_names": ["lint"]}})),
+        overlay={"presets": {"lint": {"command": "ruff check ."}}},
+    )
+    assert loaded.presets["unit"].skip_names == ("lint",)
+
+
+def test_run_option_defaults(tmp_path):
+    preset = load(tmp_path).presets["unit"]
+    assert preset.fail_fast is True
+    assert preset.max_attempts == 1
+    assert preset.skip_names == ()
+
+
+@pytest.mark.parametrize("bad", [0, 11, "3", True])
+def test_max_attempts_bounds(tmp_path, bad):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, presets={"unit": {"command": "x", "max_attempts": bad}})
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+def test_fail_fast_must_be_a_boolean(tmp_path):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, presets={"unit": {"command": "x", "fail_fast": "yes"}})
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+def test_preset_identity_is_preset_colon_task(tmp_path):
+    preset = load(tmp_path).presets["unit"]
+    assert preset.identity("t_ab12") == "unit:t_ab12"
+    assert manifest.preset_identity("unit", "t_ab12") == "unit:t_ab12"
+
+
+@pytest.mark.parametrize("task", ["", "t:ab", "t ab", None])
+def test_preset_identity_rejects_ambiguous_task(task):
+    with pytest.raises(ContractError):
+        manifest.preset_identity("unit", task)
+
+
+@pytest.mark.parametrize("kind", ["orchestration", "overlay"])
+def test_schema_files_fail_closed(kind):
+    schema = manifest.load_schema(kind)
+    assert schema["type"] == "object"
+    assert schema["additionalProperties"] is False
+
+
+def test_schema_keys_match_the_validator():
+    host = manifest.load_schema("orchestration")
+    assert set(host["properties"]) == manifest.HOST_KEYS
+    assert set(host["required"]) == set(manifest.REQUIRED)
+    preset = host["$defs"]["preset"]
+    assert preset["additionalProperties"] is False
+    assert set(preset["properties"]) == manifest.HOST_PRESET_KEYS
+
+
+def test_overlay_schema_forbids_host_only_keys():
+    overlay = manifest.load_schema("overlay")
+    assert set(overlay["properties"]) == manifest.OVERLAY_KEYS
+    preset = overlay["$defs"]["preset"]
+    assert preset["additionalProperties"] is False
+    assert set(preset["properties"]) == manifest.OVERLAY_PRESET_KEYS
+    assert manifest.OVERLAY_PRESET_KEYS < manifest.HOST_PRESET_KEYS
+
+
+def test_cli_load_board_reads_a_v1_manifest(tmp_path):
+    from worktree_gate import cli
+
+    root = tmp_path / "host"
+    board_dir = root.joinpath(*cli.BOARDS_SUBDIR, "demo")
+    board_dir.mkdir(parents=True)
+    write(board_dir, {**base(), "schema_version": 1})
+    loaded = cli.load_board("demo", None, root=root)
+    assert loaded.schema_version == 2
+    assert sorted(loaded.presets) == ["unit"]
+    assert loaded.presets["unit"].serial is True
