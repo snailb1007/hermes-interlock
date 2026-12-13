@@ -29,5 +29,6 @@
 
 - [ ] No personal paths, board slugs, project names, or profile names in logic
 - [ ] No new runtime dependency (or justified below)
+- [ ] No narrating comments; docstrings only where the contract needs them (`docs/development/agent-contract.md` §3)
 - [ ] Bypass/security fix comes with a regression test
 - [ ] Commit subject is imperative and <= 72 chars
