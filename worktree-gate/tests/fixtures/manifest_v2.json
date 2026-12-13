@@ -1,0 +1,37 @@
+{
+  "schema_version": 2,
+  "board_slug": "demo",
+  "repo_root": "/tmp/demo-repo",
+  "base_ref": "refs/heads/dev",
+  "project_id": "",
+  "worktree_dir": ".worktrees",
+  "branch_prefix": "wt/",
+  "integrate": {},
+  "presets": {
+    "unit": {
+      "command": "pytest -q",
+      "workdir": "",
+      "timeout_seconds": 0,
+      "lock_free": false,
+      "cleanup_hooks": [],
+      "env_by_profile": {
+        "builder": [],
+        "reviewer": []
+      },
+      "skip_names": [],
+      "fail_fast": true,
+      "max_attempts": 1
+    },
+    "lint": {
+      "command": "ruff check .",
+      "workdir": "worktree-gate",
+      "timeout_seconds": 120,
+      "lock_free": false,
+      "cleanup_hooks": [],
+      "env_by_profile": {},
+      "skip_names": [],
+      "fail_fast": true,
+      "max_attempts": 1
+    }
+  }
+}

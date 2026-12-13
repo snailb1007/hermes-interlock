@@ -1,10 +1,56 @@
-"""``orchestration.json`` v2: validation, defaults, and the restricted repo overlay."""
+"""``orchestration.json`` v2: validation, defaults, and the restricted repo overlay.
+
+Host manifest keys (any other key is refused with ``MANIFEST_UNKNOWN_KEY``)::
+
+    schema_version   1 or 2; a v1 manifest is normalized to v2 in memory only
+    board_slug       board the manifest belongs to
+    repo_root        absolute path of the primary checkout (reported as ``main.path``)
+    base_ref         ref the task worktrees start from (``refs/…``)
+    project_id       optional project identifier
+    worktree_dir     relative directory holding task worktrees (default ``.worktrees``)
+    branch_prefix    task branch prefix (default ``wt/``)
+    presets          name → preset, at least one
+    integrate        free-form integration settings, passed through unchanged
+
+Preset keys::
+
+    command          required shell command
+    workdir          relative subdirectory, no ``..`` (default "")
+    timeout_seconds  10–7200, 0 means the host default
+    lock_free        host-only serial flag: allow concurrent runs
+    cleanup_hooks    host-only: commands run after the preset
+    env_by_profile   host-only: environment names exposed to each profile
+    skip_names       presets this run must skip; sorted, deduplicated, must be declared
+    fail_fast        stop at the first failing preset (default true)
+    max_attempts     attempts per run, 1–10 (default 1)
+
+A preset run is identified as ``<preset>:<task id>`` (see ``preset_identity``).
+
+Merge order:
+
+1. host presets are validated, host-only keys included;
+2. overlay presets are validated and restricted to ``command``, ``workdir`` and
+   ``timeout_seconds``; the serial flag ``lock_free`` stays host-owned, so an
+   overlay preset is always serial and an overlay can never loosen a host preset;
+3. a name declared in both places fails closed with ``PRESET_CONFLICT`` naming
+   both sources instead of silently shadowing;
+4. the merged set is derived: ``skip_names`` is sorted, deduplicated and checked
+   against the merged preset names, so it may name an overlay preset; defaults
+   are materialized;
+5. ``to_dict()`` materializes the result. ``main`` emits ``path`` and nothing
+   else — ``worktree_dir``, ``branch_prefix`` and ``base_ref`` stay top-level,
+   so no derived field is duplicated per checkout.
+
+Nothing here writes a manifest: a v1 file is normalized in memory and stays
+untouched on disk, because migration is an explicit command.
+"""
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
+import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,6 +59,7 @@ from .errors import ContractError
 
 PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 BOARD_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 RELATIVE_PATH = re.compile(r"^(?!/)(?!(.*/)?\.\.(/|$)).+$")
 SUPPORTED_VERSIONS = (1, 2)
 
@@ -20,8 +67,32 @@ SUPPORTED_VERSIONS = (1, 2)
 # (secret env passthrough, arbitrary cleanup commands, unserialized runs).
 OVERLAY_ALLOWED = frozenset({"command", "workdir", "timeout_seconds"})
 HOST_ONLY = frozenset({"env_by_profile", "cleanup_hooks", "lock_free"})
+DERIVED = frozenset({"skip_names", "fail_fast", "max_attempts"})
 
+OVERLAY_PRESET_KEYS = OVERLAY_ALLOWED
+OVERLAY_KEYS = frozenset({"presets"})
+HOST_PRESET_KEYS = OVERLAY_PRESET_KEYS | HOST_ONLY | DERIVED
+HOST_KEYS = frozenset(
+    {
+        "schema_version",
+        "board_slug",
+        "repo_root",
+        "base_ref",
+        "project_id",
+        "worktree_dir",
+        "branch_prefix",
+        "presets",
+        "integrate",
+    }
+)
+OUTPUT_ONLY_KEYS = frozenset({"main"})
 REQUIRED = ("schema_version", "board_slug", "repo_root", "base_ref", "presets")
+
+SCHEMA_DIR = Path(__file__).resolve().parent / "schema"
+SCHEMAS = {
+    "orchestration": "orchestration.v2.schema.json",
+    "overlay": "overlay.v2.schema.json",
+}
 
 
 @dataclass
@@ -33,7 +104,26 @@ class Preset:
     lock_free: bool = False
     cleanup_hooks: tuple[str, ...] = ()
     env_by_profile: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    skip_names: tuple[str, ...] = ()
+    fail_fast: bool = True
+    max_attempts: int = 1
     source: str = "host"
+
+    @property
+    def serial(self) -> bool:
+        """A lock-free preset is the only one that may run beside another."""
+        return not self.lock_free
+
+    def identity(self, task_id: str) -> str:
+        return preset_identity(self.name, task_id)
+
+
+@dataclass(frozen=True)
+class Overlay:
+    """A repo overlay body plus the git spec it was read from."""
+
+    data: Mapping[str, Any]
+    source: str = "overlay"
 
 
 @dataclass
@@ -49,47 +139,173 @@ class Manifest:
     integrate: Mapping[str, Any] = field(default_factory=dict)
     overlay_used: bool = False
 
+    @property
+    def main(self) -> dict[str, str]:
+        """The primary checkout, as the only derived path this module emits."""
+        return {"path": str(self.repo_root)}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "board_slug": self.board_slug,
+            "repo_root": str(self.repo_root),
+            "base_ref": self.base_ref,
+            "project_id": self.project_id,
+            "worktree_dir": self.worktree_dir,
+            "branch_prefix": self.branch_prefix,
+            "integrate": dict(self.integrate),
+            "main": self.main,
+            "presets": {name: _preset_dict(preset) for name, preset in sorted(self.presets.items())},
+        }
+
 
 def _require(condition: bool, code: str, detail: str = "") -> None:
     if not condition:
         raise ContractError(code, detail)
 
 
-def _validate_preset(name: str, body: Mapping[str, Any], *, overlay: bool) -> None:
-    _require(bool(PRESET_NAME.match(name)), "MANIFEST_INVALID", f"preset name {name!r}")
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _strings(value: Any, *, sequence: bool = False) -> bool:
+    if isinstance(value, str):
+        return not sequence
+    if sequence:
+        return isinstance(value, Sequence) and all(isinstance(item, str) for item in value)
+    return False
+
+
+def _unknown_keys(mapping: Mapping[str, Any], allowed: frozenset[str], where: str) -> None:
+    unknown = sorted(set(mapping) - allowed)
+    if not unknown:
+        return
+    named = f"unknown key {unknown[0]!r}" if len(unknown) == 1 else f"unknown keys {unknown}"
+    raise ContractError("MANIFEST_UNKNOWN_KEY", f"{named} in {where}")
+
+
+def preset_identity(name: str, task_id: str) -> str:
+    """``<preset>:<task id>`` — the key a preset run is logged, locked and receipted under."""
+    _require(isinstance(name, str) and bool(PRESET_NAME.match(name)), "MANIFEST_INVALID", f"preset name {name!r}")
+    _require(isinstance(task_id, str) and bool(TASK_ID.match(task_id)), "MANIFEST_INVALID", f"task id {task_id!r}")
+    return f"{name}:{task_id}"
+
+
+def _validate_preset(name: str, body: Any, *, overlay: bool) -> None:
+    _require(isinstance(name, str) and bool(PRESET_NAME.match(name)), "MANIFEST_INVALID", f"preset name {name!r}")
     _require(isinstance(body, Mapping), "MANIFEST_INVALID", f"preset {name!r} is not an object")
     if overlay:
-        extra = set(body) - OVERLAY_ALLOWED
-        _require(not extra, "OVERLAY_FORBIDDEN", f"preset {name!r} sets {sorted(extra)}")
+        extra = sorted(set(body) - OVERLAY_PRESET_KEYS)
+        unknown = [key for key in extra if key not in HOST_PRESET_KEYS]
+        host_only = [key for key in extra if key in HOST_PRESET_KEYS]
+        if unknown:
+            raise ContractError("MANIFEST_UNKNOWN_KEY", f"unknown key {unknown[0]!r} in overlay preset {name!r}")
+        _require(not host_only, "OVERLAY_FORBIDDEN", f"preset {name!r} sets {host_only}")
+    else:
+        _unknown_keys(body, HOST_PRESET_KEYS, f"preset {name!r}")
     command = body.get("command")
     _require(isinstance(command, str) and command.strip() != "", "MANIFEST_INVALID", f"preset {name!r} command")
     workdir = body.get("workdir")
-    if workdir is not None:
+    if workdir not in (None, ""):
         _require(
             isinstance(workdir, str) and bool(RELATIVE_PATH.match(workdir)),
             "MANIFEST_INVALID",
             f"preset {name!r} workdir must be relative without '..'",
         )
     timeout = body.get("timeout_seconds")
-    if timeout is not None:
+    if timeout not in (None, 0):
+        _require(_is_int(timeout) and 10 <= timeout <= 7200, "MANIFEST_INVALID", f"preset {name!r} timeout_seconds")
+    if body.get("lock_free") is not None:
+        _require(isinstance(body["lock_free"], bool), "MANIFEST_INVALID", f"preset {name!r} lock_free")
+    if body.get("cleanup_hooks") is not None:
         _require(
-            isinstance(timeout, int) and 10 <= timeout <= 7200, "MANIFEST_INVALID", f"preset {name!r} timeout_seconds"
+            _strings(body["cleanup_hooks"], sequence=True),
+            "MANIFEST_INVALID",
+            f"preset {name!r} cleanup_hooks",
         )
+    env = body.get("env_by_profile")
+    if env is not None:
+        _require(isinstance(env, Mapping), "MANIFEST_INVALID", f"preset {name!r} env_by_profile")
+        for profile, names in env.items():
+            _require(
+                isinstance(profile, str) and _strings(names, sequence=True),
+                "MANIFEST_INVALID",
+                f"preset {name!r} env_by_profile[{profile!r}]",
+            )
+    skip = body.get("skip_names")
+    if skip is not None:
+        _require(_strings(skip, sequence=True), "MANIFEST_INVALID", f"preset {name!r} skip_names")
+        bad = [item for item in skip if not PRESET_NAME.match(item)]
+        _require(not bad, "MANIFEST_INVALID", f"preset {name!r} skip_names {bad}")
+    if body.get("fail_fast") is not None:
+        _require(isinstance(body["fail_fast"], bool), "MANIFEST_INVALID", f"preset {name!r} fail_fast")
+    attempts = body.get("max_attempts")
+    if attempts is not None:
+        _require(_is_int(attempts) and 1 <= attempts <= 10, "MANIFEST_INVALID", f"preset {name!r} max_attempts")
+
+
+def _build_preset(name: str, body: Mapping[str, Any], *, source: str) -> Preset:
+    return Preset(
+        name=name,
+        command=str(body["command"]),
+        workdir=str(body.get("workdir") or ""),
+        timeout_seconds=int(body.get("timeout_seconds") or 0),
+        lock_free=bool(body.get("lock_free", False)),
+        cleanup_hooks=tuple(body.get("cleanup_hooks") or ()),
+        env_by_profile={key: tuple(value) for key, value in sorted((body.get("env_by_profile") or {}).items())},
+        skip_names=tuple(sorted(set(body.get("skip_names") or ()))),
+        fail_fast=bool(body.get("fail_fast", True)),
+        max_attempts=int(body.get("max_attempts", 1)),
+        source=source,
+    )
+
+
+def _preset_dict(preset: Preset) -> dict[str, Any]:
+    return {
+        "command": preset.command,
+        "workdir": preset.workdir,
+        "timeout_seconds": preset.timeout_seconds,
+        "lock_free": preset.lock_free,
+        "cleanup_hooks": list(preset.cleanup_hooks),
+        "env_by_profile": {key: list(value) for key, value in sorted(preset.env_by_profile.items())},
+        "skip_names": list(preset.skip_names),
+        "fail_fast": preset.fail_fast,
+        "max_attempts": preset.max_attempts,
+    }
+
+
+def _derive(presets: Mapping[str, Preset]) -> None:
+    for name, preset in sorted(presets.items()):
+        _require(name not in preset.skip_names, "MANIFEST_INVALID", f"preset {name!r} skips itself")
+        unknown = [item for item in preset.skip_names if item not in presets]
+        _require(not unknown, "PRESET_UNKNOWN", f"preset {name!r} skips undeclared {unknown}")
 
 
 def load_json(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ContractError("MANIFEST_MISSING", str(path)) from exc
     except ValueError as exc:
         raise ContractError("MANIFEST_INVALID", f"{path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ContractError("MANIFEST_INVALID", f"{path}: top level is not an object")
+    return data
 
 
-def load_overlay(repo_root: Path, base_ref: str, board: str) -> dict[str, Any] | None:
+def schema_path(kind: str) -> Path:
+    name = SCHEMAS.get(kind)
+    _require(name is not None, "MANIFEST_INVALID", f"unknown schema {kind!r}")
+    return SCHEMA_DIR / str(name)
+
+
+def load_schema(kind: str) -> dict[str, Any]:
+    """Read a v2 schema that ships with this package (``orchestration`` or ``overlay``)."""
+    return load_json(schema_path(kind))
+
+
+def load_overlay(repo_root: Path, base_ref: str, board: str) -> Overlay | None:
     """Read ``<base_ref>:.hermes/presets/<board>.json`` from git, if it exists."""
-    import subprocess
-
     spec = f"{base_ref}:.hermes/presets/{board}.json"
     proc = subprocess.run(
         ["git", "-C", str(repo_root), "show", spec],
@@ -103,62 +319,82 @@ def load_overlay(repo_root: Path, base_ref: str, board: str) -> dict[str, Any] |
         data = json.loads(proc.stdout)
     except ValueError as exc:
         raise ContractError("MANIFEST_INVALID", f"overlay {spec}: {exc}") from exc
-    return data if isinstance(data, dict) else None
+    _require(isinstance(data, Mapping), "MANIFEST_INVALID", f"overlay {spec}: not an object")
+    return Overlay(data=data, source=spec)
 
 
-def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | None = None) -> Manifest:
-    """Validate a host manifest, merge an optional overlay, materialize defaults."""
-    raw = load_json(Path(path))
+def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | None = None) -> Manifest:
+    """Validate a host manifest, merge an overlay, derive defaults; never writes."""
+    manifest_path = Path(path)
+    raw = load_json(manifest_path)
+    _unknown_keys(raw, HOST_KEYS, str(manifest_path))
     for key in REQUIRED:
         _require(key in raw, "MANIFEST_INVALID", f"missing {key}")
-    version = raw.get("schema_version")
-    _require(version in SUPPORTED_VERSIONS, "MANIFEST_UNSUPPORTED_VERSION", str(version))
+    version = raw["schema_version"]
+    _require(_is_int(version) and version in SUPPORTED_VERSIONS, "MANIFEST_UNSUPPORTED_VERSION", str(version))
     board = raw["board_slug"]
     _require(isinstance(board, str) and bool(BOARD_SLUG.match(board)), "MANIFEST_INVALID", "board_slug")
     repo_root = Path(str(raw["repo_root"]))
     _require(repo_root.is_absolute(), "MANIFEST_INVALID", "repo_root must be absolute")
     _require(isinstance(raw["base_ref"], str) and raw["base_ref"].startswith("refs/"), "MANIFEST_INVALID", "base_ref")
+    host_presets = raw["presets"]
+    _require(isinstance(host_presets, Mapping), "MANIFEST_INVALID", "presets")
 
     presets: dict[str, Preset] = {}
-    for name, body in (raw.get("presets") or {}).items():
+    for name, body in host_presets.items():
         _validate_preset(name, body, overlay=False)
-        presets[name] = Preset(
-            name=name,
-            command=str(body["command"]),
-            workdir=str(body.get("workdir") or ""),
-            timeout_seconds=int(body.get("timeout_seconds") or 0),
-            lock_free=bool(body.get("lock_free", False)),
-            cleanup_hooks=tuple(body.get("cleanup_hooks") or ()),
-            env_by_profile={k: tuple(v) for k, v in (body.get("env_by_profile") or {}).items()},
-            source="host",
-        )
+        presets[name] = _build_preset(name, body, source="host")
 
     overlay_used = False
     if overlay is not None:
-        for name, body in (overlay.get("presets") or overlay).items():
+        spec = overlay if isinstance(overlay, Overlay) else Overlay(data=overlay)
+        _require(isinstance(spec.data, Mapping), "MANIFEST_INVALID", f"overlay {spec.source}: not an object")
+        _unknown_keys(spec.data, OVERLAY_KEYS, f"overlay {spec.source}")
+        if "presets" in spec.data:
+            _require(isinstance(spec.data["presets"], Mapping), "MANIFEST_INVALID", f"overlay {spec.source} presets")
+            _require(len(spec.data["presets"]) >= 1, "MANIFEST_INVALID", f"overlay {spec.source} presets is empty")
+        for name, body in (spec.data.get("presets") or {}).items():
             _validate_preset(name, body, overlay=True)
-            _require(name not in presets, "PRESET_CONFLICT", name)
-            overlay_used = True
-            presets[name] = Preset(
-                name=name,
-                command=str(body["command"]),
-                workdir=str(body.get("workdir") or ""),
-                timeout_seconds=int(body.get("timeout_seconds") or 0),
-                source="overlay",
+            _require(
+                name not in presets,
+                "PRESET_CONFLICT",
+                f"preset {name!r} is declared by {manifest_path} and by overlay {spec.source}",
             )
+            presets[name] = _build_preset(name, body, source="overlay")
+            overlay_used = True
 
     _require(len(presets) >= 1, "MANIFEST_INVALID", "no presets after merge")
-    worktree_dir = str(raw.get("worktree_dir") or ".worktrees")
-    _require(bool(RELATIVE_PATH.match(worktree_dir)), "MANIFEST_INVALID", "worktree_dir")
+    _derive(presets)
+
+    worktree_dir = raw["worktree_dir"] if "worktree_dir" in raw else ".worktrees"
+    _require(
+        isinstance(worktree_dir, str) and bool(RELATIVE_PATH.match(worktree_dir)),
+        "MANIFEST_INVALID",
+        "worktree_dir",
+    )
+    branch_prefix = raw["branch_prefix"] if "branch_prefix" in raw else "wt/"
+    _require(
+        isinstance(branch_prefix, str)
+        and branch_prefix.strip() != ""
+        and not branch_prefix.startswith("/")
+        and ".." not in branch_prefix,
+        "MANIFEST_INVALID",
+        "branch_prefix",
+    )
+    project_id = raw.get("project_id") or ""
+    _require(isinstance(project_id, str), "MANIFEST_INVALID", "project_id")
+    integrate = raw.get("integrate") or {}
+    _require(isinstance(integrate, Mapping), "MANIFEST_INVALID", "integrate")
+
     return Manifest(
         schema_version=2,
         board_slug=board,
         repo_root=repo_root,
         base_ref=str(raw["base_ref"]),
         presets=presets,
-        project_id=str(raw.get("project_id") or ""),
+        project_id=str(project_id),
         worktree_dir=worktree_dir,
-        branch_prefix=str(raw.get("branch_prefix") or "wt/"),
-        integrate=dict(raw.get("integrate") or {}),
+        branch_prefix=branch_prefix,
+        integrate=dict(integrate),
         overlay_used=overlay_used,
     )
