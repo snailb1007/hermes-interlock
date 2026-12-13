@@ -1,0 +1,252 @@
+"""pr-check: lint the PR contract and the module manifests on the target branch.
+
+Two contracts are checked before a push and before review:
+
+* the PR contract - a conventional-commit title inside the configured length,
+  and every configured H2 section present in the body;
+* the repository contract - a module whose files changed must bump its own
+  ``plugin.yaml`` version, and every ``requires_plugins`` range must be
+  satisfied by the versions in the tree being proposed. That is how a stale
+  manifest on the target branch (a range that no longer matches, or a change
+  that shipped without a version bump) fails the gate instead of merging.
+
+Parsing is limited to the manifest fields this check reads, so the module stays
+stdlib-only: no YAML dependency at runtime.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import config, gitcmd
+from .manifest import BoardManifest
+
+MODULE_VERSION = re.compile(r"^version:\s*[\"']?([0-9]+)\.([0-9]+)\.([0-9]+)[\"']?\s*$", re.MULTILINE)
+MODULE_MANIFEST = "plugin.yaml"
+
+
+@dataclass(frozen=True)
+class Violation:
+    """One refused contract, with the fact that refused it."""
+
+    code: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class Module:
+    """The manifest facts pr-check reads: version and required plugin ranges."""
+
+    name: str
+    version: str
+    requires: tuple[tuple[str, str], ...] = ()
+
+
+def _version_tuple(text: str) -> tuple[int, int, int] | None:
+    match = MODULE_VERSION.search(text)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _parse_version(value: str) -> tuple[int, ...] | None:
+    parts = value.strip().strip("'\"").split(".")
+    if not parts or any(not part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def satisfies(version: str, spec: str) -> bool:
+    """Whether ``version`` meets a comma-separated ``>=x,<y`` range; empty spec accepts."""
+    constraints = [part.strip() for part in spec.split(",") if part.strip()]
+    if not constraints:
+        return True
+    current = _parse_version(version)
+    if current is None:
+        return False
+    for constraint in constraints:
+        operator = next((item for item in (">=", "<=", "==", ">", "<") if constraint.startswith(item)), "")
+        if not operator:
+            return False
+        wanted = _parse_version(constraint[len(operator) :])
+        if wanted is None:
+            return False
+        if operator == ">=" and not current >= wanted:
+            return False
+        if operator == "<=" and not current <= wanted:
+            return False
+        if operator == ">" and not current > wanted:
+            return False
+        if operator == "<" and not current < wanted:
+            return False
+        if operator == "==" and not current == wanted:
+            return False
+    return True
+
+
+def _requires(text: str) -> tuple[tuple[str, str], ...]:
+    entries: list[tuple[str, str]] = []
+    in_block = False
+    current = ""
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if raw[0] not in " \t":
+            in_block = raw.split(":", 1)[0].strip() == "requires_plugins"
+            current = ""
+            continue
+        if not in_block:
+            continue
+        stripped = raw.strip()
+        if stripped.startswith("- "):
+            stripped = stripped[2:].strip()
+            current = ""
+        key, _, value = stripped.partition(":")
+        value = value.strip().strip("'\"")
+        if key.strip() == "id":
+            current = value
+        elif key.strip() == "version_range" and current:
+            entries.append((current, value))
+    return tuple(entries)
+
+
+def parse_manifest(name: str, text: str) -> Module | None:
+    """``None`` when the manifest carries no readable version."""
+    version = _version_tuple(text)
+    if version is None:
+        return None
+    return Module(name=name, version=".".join(str(part) for part in version), requires=_requires(text))
+
+
+def lint_title(title: str, *, max_length: int = config.DEFAULT_TITLE_MAX_LENGTH) -> tuple[Violation, ...]:
+    candidate = title.strip()
+    violations: list[Violation] = []
+    if not re.match(
+        r"^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9._/-]+\))?!?: \S",
+        candidate,
+    ):
+        violations.append(Violation("TITLE_INVALID", f"not a conventional-commit title: {candidate!r}"))
+    if max_length and len(candidate) > max_length:
+        violations.append(Violation("TITLE_INVALID", f"title is {len(candidate)} characters, limit is {max_length}"))
+    return tuple(violations)
+
+
+def lint_body(body: str, *, required_sections: Sequence[str]) -> tuple[Violation, ...]:
+    missing = [
+        Violation("BODY_MISSING_SECTION", f"missing H2 section: ## {name}")
+        for name in required_sections
+        if f"## {name}" not in body
+    ]
+    return tuple(missing)
+
+
+def _manifest_paths(repo_root: Path, ref: str) -> tuple[str, ...]:
+    listing = gitcmd.run(repo_root, "ls-tree", "-r", "--name-only", ref)
+    return tuple(
+        line.strip()
+        for line in listing.splitlines()
+        if line.strip().endswith("/" + MODULE_MANIFEST) and line.strip().count("/") == 1
+    )
+
+
+def _scan(repo_root: Path, ref: str) -> tuple[dict[str, Module], list[Violation], set[str]]:
+    modules: dict[str, Module] = {}
+    violations: list[Violation] = []
+    broken: set[str] = set()
+    for path in _manifest_paths(repo_root, ref):
+        name = path.split("/", 1)[0]
+        code, text = gitcmd.try_run(repo_root, "show", f"{ref}:{path}")
+        parsed = parse_manifest(name, text) if code == 0 else None
+        if parsed is None:
+            broken.add(name)
+            violations.append(Violation("MANIFEST_INVALID", f"{name}: no readable version in {path} at {ref}"))
+            continue
+        modules[name] = parsed
+    return modules, violations, broken
+
+
+def _changed_modules(repo_root: Path, base_ref: str, head: str, known: Sequence[str]) -> tuple[str, ...]:
+    changed = gitcmd.run(repo_root, "diff", "--name-only", f"{base_ref}..{head}")
+    directories = {line.split("/", 1)[0] for line in changed.splitlines() if "/" in line}
+    return tuple(sorted(name for name in directories if name in set(known)))
+
+
+def lint_manifests(repo_root: Path, *, base_ref: str, head: str) -> tuple[Violation, ...]:
+    """Stale-manifest gate between the target branch and the proposed head."""
+    head_modules, violations, broken = _scan(repo_root, head)
+    base_modules, base_violations, _base_broken = _scan(repo_root, base_ref)
+    known = sorted(set(head_modules) | set(base_modules))
+    for name in _changed_modules(repo_root, base_ref, head, known):
+        proposed = head_modules.get(name)
+        if proposed is None:
+            continue
+        current = base_modules.get(name)
+        if current is not None and current.version == proposed.version:
+            violations.append(
+                Violation("MANIFEST_STALE", f"{name}: files changed but plugin.yaml stayed at {proposed.version}")
+            )
+    for name, module in sorted(head_modules.items()):
+        for required, spec in module.requires:
+            target = head_modules.get(required)
+            if target is None:
+                if required not in broken:
+                    violations.append(Violation("MANIFEST_STALE", f"{name}: requires {required}, absent at {head}"))
+                continue
+            if not satisfies(target.version, spec):
+                violations.append(
+                    Violation(
+                        "MANIFEST_STALE",
+                        f"{name}: requires {required} {spec}, but {head} has {required} {target.version}",
+                    )
+                )
+    return _dedupe([*violations, *base_violations])
+
+
+def _dedupe(violations: Sequence[Violation]) -> tuple[Violation, ...]:
+    seen: dict[tuple[str, str], None] = {}
+    for item in violations:
+        seen.setdefault((item.code, item.detail), None)
+    return tuple(Violation(code, detail) for code, detail in seen)
+
+
+def check(
+    *,
+    title: str,
+    body: str,
+    required_sections: Sequence[str] = config.DEFAULT_REQUIRED_SECTIONS,
+    max_length: int = config.DEFAULT_TITLE_MAX_LENGTH,
+    repo_root: Path | None = None,
+    base_ref: str | None = None,
+    head: str | None = None,
+) -> tuple[Violation, ...]:
+    """Every contract violation for one proposed pull request."""
+    violations = list(lint_title(title, max_length=max_length))
+    violations.extend(lint_body(body, required_sections=required_sections))
+    if repo_root is not None and base_ref and head:
+        violations.extend(lint_manifests(repo_root, base_ref=base_ref, head=head))
+    return _dedupe(violations)
+
+
+def for_manifest(
+    board: BoardManifest,
+    settings: config.Settings,
+    *,
+    title: str,
+    body: str,
+    head: str,
+) -> tuple[Violation, ...]:
+    """Run every check with the board's own PR contract and base ref."""
+    from .pr_metadata import required_sections, target_ref, title_limit
+
+    return check(
+        title=title,
+        body=body,
+        required_sections=required_sections(board, settings),
+        max_length=title_limit(board, settings),
+        repo_root=board.repo_root,
+        base_ref=target_ref(board),
+        head=head,
+    )

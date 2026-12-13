@@ -1,0 +1,258 @@
+"""PR metadata derived from the commits and from verified receipts only.
+
+Two evidence paths exist, and the generated body says which one it is on:
+
+* a verified ``worktree-gate`` receipt for the integrated commit names the
+  preset, the commit and the exit code - the body cites exactly those facts;
+* otherwise the body prints the pre-receipt fallback, which claims no preset,
+  command or exit code at all.
+
+Nothing in the body is typed by hand: the title and the summary come from ``git
+log``, the evidence block from receipts, and the merge-danger block from which
+files more than one card branch touched.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import config, gitcmd
+from .manifest import BoardManifest
+from .receipt_store import Receipt
+
+CONVENTIONAL_TITLE = re.compile(
+    r"^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9._/-]+\))?!?: \S.*$"
+)
+MAX_SUMMARY_COMMITS = 30
+
+
+@dataclass(frozen=True)
+class Metadata:
+    """The title, the body and the facts the body was derived from."""
+
+    title: str
+    body: str
+    base_ref: str
+    labels: tuple[str, ...]
+    commit: str
+    presets: tuple[str, ...]
+    receipts: tuple[str, ...]
+    fallback: bool
+
+
+def _git(root: Path, *args: str) -> str:
+    return gitcmd.run(root, *args)
+
+
+def open_pull_request(
+    meta: Metadata,
+    *,
+    draft: bool = True,
+    repo_root: Path | None = None,
+    runner: Callable[..., object] | None = None,
+) -> object:
+    """Create the pull request with ``gh``; reachable only from ``--open-pr``.
+
+    The body is handed to ``gh`` through a temporary file so a multi-kilobyte
+    body never has to fit in one shell argument, and the file is removed again
+    whatever ``gh`` returns. Nothing calls this function unless the caller asked
+    for it: PR creation is opt-in and off by default.
+    """
+    import subprocess
+    import tempfile
+
+    command = runner if runner is not None else subprocess.run
+    handle = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8")
+    try:
+        handle.write(meta.body)
+        handle.close()
+        arguments = ["gh", "pr", "create", "--title", meta.title, "--base", meta.base_ref, "--body-file", handle.name]
+        for label in meta.labels:
+            arguments.extend(["--label", label])
+        if draft:
+            arguments.append("--draft")
+        return command(arguments, cwd=str(repo_root or Path.cwd()), capture_output=True, text=True, check=False)
+    finally:
+        Path(handle.name).unlink(missing_ok=True)
+
+
+def target_ref(board: BoardManifest) -> str:
+    """``worktree.pr_metadata.base_ref`` overrides the manifest base ref for the PR."""
+    return str(board.pr_metadata.get("base_ref") or board.base_ref)
+
+
+def labels(board: BoardManifest, settings: config.Settings) -> tuple[str, ...]:
+    declared = board.pr_metadata.get("labels")
+    if declared is None:
+        return tuple(name for name in (settings.default_pr_label,) if name)
+    if isinstance(declared, str):
+        declared = [declared]
+    return tuple(str(name) for name in declared)
+
+
+def title_limit(board: BoardManifest, settings: config.Settings) -> int:
+    return int(board.pr_metadata.get("title_max_length", settings.title_max_length))
+
+
+def required_sections(board: BoardManifest | None, settings: config.Settings) -> tuple[str, ...]:
+    if board is not None:
+        declared = board.pr_metadata.get("required_sections")
+        if declared is not None:
+            return tuple(str(name) for name in declared)
+    return tuple(settings.require_pr_body_sections)
+
+
+def _commits(board: BoardManifest, head: str) -> tuple[tuple[str, str], ...]:
+    target = target_ref(board)
+    raw = _git(board.repo_root, "log", "--no-merges", "--reverse", "--format=%H%x1f%s", f"{target}..{head}")
+    records: list[tuple[str, str]] = []
+    for line in raw.splitlines():
+        if "\x1f" not in line:
+            continue
+        sha, subject = line.split("\x1f", 1)
+        if sha.strip():
+            records.append((sha.strip(), subject.strip()))
+    return tuple(records)
+
+
+def _truncate(text: str, limit: int) -> str:
+    if limit <= 0 or len(text) <= limit:
+        return text.strip()
+    cut = text[:limit]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.strip()
+
+
+def derive_title(board: BoardManifest, *, head: str, limit: int | None = None) -> str:
+    """The newest conventional commit subject, else a factual integration title."""
+    records = _commits(board, head)
+    for _sha, subject in reversed(records):
+        if CONVENTIONAL_TITLE.match(subject):
+            return _truncate(subject, limit or config.DEFAULT_TITLE_MAX_LENGTH)
+    if not records:
+        return _truncate("chore(integrate): merge card branches", limit or config.DEFAULT_TITLE_MAX_LENGTH)
+    cards = len({subject for _sha, subject in records})
+    return _truncate(f"chore(integrate): merge {cards} card change(s)", limit or config.DEFAULT_TITLE_MAX_LENGTH)
+
+
+def _changed_files(board: BoardManifest, branch: str) -> tuple[str, ...]:
+    raw = _git(board.repo_root, "diff", "--name-only", f"{target_ref(board)}...{branch}")
+    return tuple(line.strip() for line in raw.splitlines() if line.strip())
+
+
+def _shared_files(board: BoardManifest, branches: Sequence[str]) -> tuple[str, ...]:
+    counts: dict[str, int] = {}
+    for branch in branches:
+        for name in set(_changed_files(board, branch)):
+            counts[name] = counts.get(name, 0) + 1
+    return tuple(sorted(name for name, count in counts.items() if count > 1))
+
+
+def _summary(records: Sequence[tuple[str, str]]) -> list[str]:
+    if not records:
+        return ["- No commit between the target branch and the integrated head."]
+    lines = [f"- `{sha[:12]}` {subject}" for sha, subject in records[:MAX_SUMMARY_COMMITS]]
+    if len(records) > MAX_SUMMARY_COMMITS:
+        lines.append(f"- ... and {len(records) - MAX_SUMMARY_COMMITS} more commits")
+    return lines
+
+
+def _evidence(
+    head: str,
+    verified: Sequence[Receipt],
+    ignored: Sequence[Receipt],
+    presets: Sequence[str],
+) -> list[str]:
+    lines: list[str] = []
+    if verified:
+        lines.append(f"Verified `worktree-gate` receipts for `{head[:12]}`:")
+        lines.append("")
+        for item in sorted(verified, key=lambda receipt: (receipt.preset, receipt.path.name)):
+            lines.append(f"- `{item.preset}`: exit {item.exit_code} (keyid `{item.keyid}`, receipt `{item.path.name}`)")
+        lines.append("")
+        lines.append("Presets covered: " + ", ".join(f"`{preset}`" for preset in presets) + ".")
+    else:
+        lines.append(
+            f"**Fallback (pre-receipt path).** No verifiable `worktree-gate` receipt covers `{head[:12]}`, "
+            "so no preset, command, or exit code is claimed here. Run `hermes gate verify` for this commit "
+            "and regenerate with `hermes integrate pr-metadata` to cite a receipt."
+        )
+    if ignored:
+        codes = ", ".join(sorted({item.error or "RECEIPT_INVALID" for item in ignored}))
+        noun = "receipt was" if len(ignored) == 1 else "receipts were"
+        lines.append("")
+        lines.append(f"{len(ignored)} {noun} present but did not verify ({codes}); none of them is cited.")
+    return lines
+
+
+def _danger(board: BoardManifest, branches: Sequence[str], shared: Sequence[str]) -> list[str]:
+    lines = [
+        f"- Target: `{target_ref(board)}`",
+        "- Card branches: " + (", ".join(f"`{branch}`" for branch in branches) or "none"),
+    ]
+    if shared:
+        lines.append("- Files touched by more than one card: " + ", ".join(f"`{path}`" for path in shared))
+    else:
+        lines.append("- Files touched by more than one card: none")
+    return lines
+
+
+def build(
+    board: BoardManifest,
+    *,
+    head: str,
+    branches: Sequence[str],
+    chain: Sequence[Receipt],
+    settings: config.Settings | None = None,
+) -> Metadata:
+    """Derive a conventional title and a factual body for one integrated head."""
+    settings = settings or config.Settings()
+    relevant = tuple(item for item in chain if item.commit == head)
+    verified = tuple(item for item in relevant if item.verified)
+    ignored = tuple(item for item in relevant if not item.verified)
+    presets = tuple(sorted({item.preset for item in verified}))
+    cited = tuple(sorted(item.path.name for item in verified))
+    sections = required_sections(board, settings)
+    summary = _summary(_commits(board, head))
+    evidence = _evidence(head, verified, ignored, presets)
+    danger = _danger(board, branches, _shared_files(board, branches))
+
+    blocks: list[str] = []
+    for name in sections:
+        if name == "Summary":
+            blocks.extend(["## Summary", "", *summary])
+        elif name == "Evidence":
+            blocks.extend(["## Evidence", "", *evidence])
+        elif name == "Merge Danger":
+            blocks.extend(["## Merge Danger", "", *danger])
+        else:
+            blocks.extend([f"## {name}", "", f"No content is generated for the `{name}` section."])
+        blocks.append("")
+    body = "\n".join(blocks).rstrip() + "\n"
+    return Metadata(
+        title=derive_title(board, head=head, limit=title_limit(board, settings)),
+        body=body,
+        base_ref=target_ref(board),
+        labels=labels(board, settings),
+        commit=head,
+        presets=presets,
+        receipts=cited,
+        fallback=not verified,
+    )
+
+
+def as_json(meta: Metadata) -> Mapping[str, object]:
+    return {
+        "title": meta.title,
+        "body": meta.body,
+        "base_ref": meta.base_ref,
+        "labels": list(meta.labels),
+        "commit": meta.commit,
+        "presets": list(meta.presets),
+        "receipts": list(meta.receipts),
+        "fallback": meta.fallback,
+    }
