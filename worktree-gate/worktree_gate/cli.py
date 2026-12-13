@@ -12,7 +12,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from . import config, evidence, manifest
+from . import config, evidence, manifest, worktrees
 from .errors import ContractError
 
 BOARDS_SUBDIR = ("kanban", "boards")
@@ -120,6 +120,44 @@ def cmd_allowlist(args: argparse.Namespace) -> int:
     return _not_implemented("allowlist")
 
 
+def _layout(args: argparse.Namespace) -> tuple[worktrees.Layout, str]:
+    """Manifest layout when one is readable, Python defaults otherwise."""
+    root = config.hermes_root()
+    settings = config.load_settings(root=root)
+    board = (args.board or os.environ.get("HERMES_KANBAN_BOARD") or "").strip()
+    repo_override = Path(args.repo).expanduser() if args.repo else None
+    layout: worktrees.Layout | None = None
+    source = "default"
+    if board:
+        path = manifest_path(board, root)
+        if path.is_file():
+            loaded = load_board(board, settings, root)
+            layout = worktrees.Layout(
+                repo_root=repo_override or loaded.repo_root,
+                worktree_dir=loaded.worktree_dir,
+                branch_prefix=loaded.branch_prefix,
+                base_ref=loaded.base_ref,
+            )
+            source = "manifest"
+    if layout is None:
+        layout = worktrees.Layout(repo_root=repo_override or worktrees.discover_repo_root())
+    return layout, source
+
+
+def cmd_prepare(args: argparse.Namespace) -> int:
+    layout, source = _layout(args)
+    result = worktrees.prepare(args.task, layout)
+    print(f"prepared {result.path} ({result.action}, branch {result.branch}, layout {source})")
+    return 0
+
+
+def cmd_heal(args: argparse.Namespace) -> int:
+    layout, source = _layout(args)
+    result = worktrees.heal(args.task, layout)
+    print(f"healed {result.path} ({result.action}, branch {result.branch}, layout {source})")
+    return 0
+
+
 def dispatch(args: argparse.Namespace) -> int:
     handler = getattr(args, "handler", None)
     if handler is None:  # pragma: no cover - argparse always sets it
@@ -145,8 +183,6 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     check.set_defaults(handler=cmd_check)
 
     for name, help_text in (
-        ("prepare", "materialize a task worktree"),
-        ("heal", "repair a diverged or interrupted worktree"),
         ("collect", "collect signed receipts for a head commit"),
         ("review-run", "run the review harness for a task"),
         ("migrate-presets", "report presets orphaned between .conf and manifests"),
@@ -157,6 +193,35 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         sub = subs.add_parser(name, help=help_text)
         sub.add_argument("rest", nargs="*")
         sub.set_defaults(handler=lambda _a, _n=name: _not_implemented(_n))
+
+    prepare = subs.add_parser(
+        "prepare",
+        help="materialize a task worktree from the board manifest (idempotent)",
+        description=(
+            "Materialize a task worktree at <repo>/<worktree_dir>/<task> on branch <branch_prefix><task>. "
+            "The layout comes from the board manifest; without one, Python defaults apply "
+            "(.worktrees, wt/, HEAD), so no shell hook is required. Re-running is idempotent: an existing "
+            "registered worktree is left unchanged, and a worktree whose directory was removed is re-attached "
+            "to its existing branch."
+        ),
+    )
+    prepare.add_argument("task")
+    prepare.add_argument("--board")
+    prepare.add_argument("--repo", help="repo root (default: the manifest repo_root, else the current git work tree)")
+    prepare.set_defaults(handler=cmd_prepare)
+
+    heal = subs.add_parser(
+        "heal",
+        help="repair a missing or stale task worktree without discarding local work",
+        description=(
+            "Recreate a missing task worktree or re-register a stale one. Local work is never discarded: a "
+            "worktree with commits beyond the base ref is refused, and uncommitted changes are left intact."
+        ),
+    )
+    heal.add_argument("task")
+    heal.add_argument("--board")
+    heal.add_argument("--repo", help="repo root (default: the manifest repo_root, else the current git work tree)")
+    heal.set_defaults(handler=cmd_heal)
 
     verify = subs.add_parser("verify", help="run one preset under the host-wide lock")
     verify.add_argument("preset")
