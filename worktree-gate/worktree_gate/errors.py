@@ -33,6 +33,10 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "RECEIPT_NOT_REVIEW": "Receipt was not produced by review-run.",
     "EVIDENCE_SIGNAL_MISSING": "Receipt carries no verification_signal; it needs --allow-legacy-receipt.",
     "HEAD_DRIFT": "Task head does not match the commit the receipt attests.",
+    "ATTESTATION_MISSING": "No readable merge attestation exists for this board and task.",
+    "ATTESTATION_INVALID": "The merge attestation is not the record approve-merge produces.",
+    "HARVEST_NOT_ANCESTOR": "The approved merge is not an ancestor of the target ref.",
+    "REF_UNRESOLVED": "The configured target ref is not a resolvable commit in this repository.",
     "WORKTREE_AMBIGUOUS": "Layout is ambiguous; refusing to guess.",
     "NOT_IMPLEMENTED": "This subcommand is not implemented in this build.",
 }
