@@ -1,0 +1,114 @@
+"""Read-only board snapshot: totals, per-status and per-assignee counts."""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+try:  # package import when loaded by the plugin loader
+    from .paths import board_db_path
+except ImportError:  # pragma: no cover - plain-module import (tests)
+    from paths import board_db_path
+
+TERMINAL_STATUSES = ("archived", "cancelled", "done", "failed")
+NO_BOARD = "no board"
+
+
+def open_readonly(path: Path) -> sqlite3.Connection:
+    """Open with ``mode=ro`` and ``query_only=ON``: a snapshot can never mutate the board."""
+    conn = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+@dataclass(frozen=True)
+class BoardSnapshot:
+    path: Path
+    present: bool
+    total: int = 0
+    open_tasks: int = 0
+    counts_by_status: tuple[tuple[str, int], ...] = ()
+    counts_by_assignee: tuple[tuple[str, int], ...] = ()
+    open_ids: tuple[str, ...] = ()
+
+
+def has_tasks_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").fetchone()
+    return row is not None
+
+
+def _missing(path: Path) -> BoardSnapshot:
+    return BoardSnapshot(path=path, present=False)
+
+
+def collect(path: Path | str) -> BoardSnapshot:
+    board = Path(path).expanduser()
+    if not board.is_file():
+        return _missing(board)
+    conn = open_readonly(board)
+    try:
+        if not has_tasks_table(conn):
+            return _missing(board)
+        try:
+            return _snapshot(conn, board)
+        except sqlite3.DatabaseError:
+            # An older or foreign schema is reported, never raised: a snapshot
+            # reader must not be the thing that breaks a board inspection.
+            return _missing(board)
+    finally:
+        conn.close()
+
+
+def _snapshot(conn: sqlite3.Connection, board: Path) -> BoardSnapshot:
+    marks = ", ".join("?" for _ in TERMINAL_STATUSES)
+    total = int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+    counts_by_status = tuple(
+        (str(row[0]), int(row[1]))
+        for row in conn.execute("SELECT status, COUNT(*) FROM tasks GROUP BY status ORDER BY status")
+    )
+    counts_by_assignee = tuple(
+        (str(row[0]), int(row[1]))
+        for row in conn.execute(
+            "SELECT COALESCE(assignee, '-'), COUNT(*) FROM tasks GROUP BY COALESCE(assignee, '-') "
+            "ORDER BY COALESCE(assignee, '-')"
+        )
+    )
+    open_ids = tuple(
+        str(row[0])
+        for row in conn.execute(f"SELECT id FROM tasks WHERE status NOT IN ({marks}) ORDER BY id", TERMINAL_STATUSES)
+    )
+    return BoardSnapshot(
+        path=board,
+        present=True,
+        total=total,
+        open_tasks=len(open_ids),
+        counts_by_status=counts_by_status,
+        counts_by_assignee=counts_by_assignee,
+        open_ids=open_ids,
+    )
+
+
+def _count_block(title: str, pairs: tuple[tuple[str, int], ...]) -> list[str]:
+    if not pairs:
+        return [f"by {title}: (none)"]
+    return [f"by {title}:"] + [f"  {name}: {count}" for name, count in sorted(pairs)]
+
+
+def render(snapshot: BoardSnapshot) -> str:
+    if not snapshot.present:
+        return f"{NO_BOARD}: {snapshot.path} (nothing to report)"
+    lines = [
+        f"board: {snapshot.path}",
+        f"tasks: {snapshot.total} total, {snapshot.open_tasks} open",
+        *_count_block("status", snapshot.counts_by_status),
+        *_count_block("assignee", snapshot.counts_by_assignee),
+        f"open: {' '.join(snapshot.open_ids) if snapshot.open_ids else '(none)'}",
+    ]
+    return "\n".join(lines)
+
+
+def report(db: str | None = None) -> tuple[str, int]:
+    """A missing or unreadable board is reported, never raised."""
+    return render(collect(board_db_path(db))), 0

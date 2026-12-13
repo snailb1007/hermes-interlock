@@ -1,0 +1,12 @@
+# role-guard fragment for the orchestrator role.
+# Merge these keys into the host shared role-guard config.
+# A fragment only: scaffolding never writes a complete profile config, and it
+# leaves any file that already exists alone.
+worker_profiles:
+  - orchestrator
+orchestrator_write_globs:
+  - ".planning/**"
+role_overrides:
+  orchestrator:
+    mode: docs_only
+    allow_push: false
