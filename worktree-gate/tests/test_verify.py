@@ -39,7 +39,23 @@ def _pids_gone(pid, timeout=10.0):
     return False
 
 
+def _git_repo(repo: Path) -> str:
+    """A one-commit git repo; verify records commit and tree, so the repo must be real."""
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "main.txt").write_text("main\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "main.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=gate", "-c", "user.email=gate@example.invalid", "commit", "-qm", "c"],
+        check=True,
+    )
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    return head.stdout.strip()
+
+
 def _write_board(root: Path, repo: Path, slug: str, command: str, preset: str = "slow") -> None:
+    if not (repo / ".git").exists():
+        _git_repo(repo)
     board_dir = root / "kanban" / "boards" / slug
     board_dir.mkdir(parents=True)
     (board_dir / "orchestration.json").write_text(
@@ -63,6 +79,7 @@ def _cli_env(home: Path, state: Path, key: Path) -> dict[str, str]:
         "HERMES_HOME": str(home),
         "HERMES_GATE_STATE_DIR": str(state),
         "HERMES_GATE_EVIDENCE_KEY_FILE": str(key),
+        "HERMES_PROFILE": "builder",
         "PYTHONPATH": str(PLUGIN_DIR),
     }
 
@@ -106,13 +123,14 @@ def test_verify_serializes_on_the_host_lock(tmp_path, boards):
     for path in receipts:
         stored, signature = evidence.read_receipt(path)
         assert evidence.verify(evidence.validate_key(key), stored, signature)
-        assert stored["preset"] == "slow"
+        assert stored["externalParameters"]["preset"] == "slow"
 
 
 def test_verify_runs_the_preset_in_the_repo_override(tmp_path):
     home, state, repo, tree = tmp_path / "hermes", tmp_path / "state", tmp_path / "repo", tmp_path / "tree"
     repo.mkdir()
     tree.mkdir()
+    head = _git_repo(tree)
     _write_board(home, repo, "alpha", "pwd", preset="where")
     key = evidence.keygen(state / "receipt.key")
     proc = subprocess.run(
@@ -138,6 +156,12 @@ def test_verify_runs_the_preset_in_the_repo_override(tmp_path):
     assert proc.returncode == 0, proc.stderr
     summary = json.loads(proc.stdout)
     assert Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8").strip() == str(tree)
+    assert summary["commit"] == head
+    stored, signature = evidence.read_receipt(Path(summary["receipt"]))
+    assert evidence.verify(evidence.validate_key(key), stored, signature)
+    assert stored["resolvedDependencies"]["commit"] == head
+    assert stored["externalParameters"]["preset"] == "where"
+    assert stored["builder"]["id"] == "hermes-gate/builder"
 
 
 def test_lock_free_still_takes_the_host_lock_but_skips_the_preset_guard(tmp_path):
@@ -298,9 +322,10 @@ from pathlib import Path
 from worktree_gate import evidence
 os.replace = lambda src, dst: os.kill(os.getpid(), signal.SIGKILL)
 key = evidence.validate_key({str(key)!r})
-receipt = evidence.build_receipt(board="demo", task="t1", head="c" * 40, preset="unit",
-                                 exit_code=0, started=1.0, ended=2.0, runner="builder")
-evidence.write_receipt(Path({str(receipts)!r}), "demo", "t1", receipt, evidence.sign(key, receipt))
+receipt = evidence.build_receipt(key=key, board="demo", task="t1", preset="unit", checks=("unit",),
+                                 commit="c" * 40, tree="d" * 40, manifest_digest="sha256:" + "e" * 64,
+                                 exit_code=0, timed_out=False, started=1.0, ended=2.0, runner="builder")
+evidence.write_receipt(Path({str(receipts)!r}), receipt, evidence.sign(key, receipt))
 """
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True)
     assert proc.returncode == -signal.SIGKILL, proc.stderr
@@ -316,9 +341,21 @@ evidence.write_receipt(Path({str(receipts)!r}), "demo", "t1", receipt, evidence.
 def test_receipt_publish_is_one_rename_and_leaves_no_temp(tmp_path):
     key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
     receipt = evidence.build_receipt(
-        board="demo", task="t1", head="d" * 40, preset="unit", exit_code=0, started=1.0, ended=2.0, runner="builder"
+        key=key,
+        board="demo",
+        task="t1",
+        preset="unit",
+        checks=("unit",),
+        commit="d" * 40,
+        tree="c" * 40,
+        manifest_digest="sha256:" + "e" * 64,
+        exit_code=0,
+        timed_out=False,
+        started=1.0,
+        ended=2.0,
+        runner="builder",
     )
-    target = evidence.write_receipt(tmp_path / "receipts", "demo", "t1", receipt, evidence.sign(key, receipt))
+    target = evidence.write_receipt(tmp_path / "receipts", receipt, evidence.sign(key, receipt))
     assert sorted(p.name for p in target.parent.iterdir()) == [target.name]
     stored, signature = evidence.read_receipt(target)
     assert evidence.verify(key, stored, signature)

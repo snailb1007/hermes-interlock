@@ -9,6 +9,17 @@ timeout kills the whole group (SIGTERM, then SIGKILL after a grace period).
 Both output streams are captured into the run's evidence directory, and the
 signed receipt is published atomically.
 
+``collect`` and ``review-run`` are readers: they verify existing receipts with
+the one host-shared key (``<state_dir>/receipt.key``, or
+``HERMES_GATE_EVIDENCE_KEY_FILE``) across every profile evidence directory -
+``<hermes_root>/profiles/<name>/evidence``, an explicit ``--evidence-dir``,
+``HERMES_EVIDENCE_DIR`` - and the verify runner's own ``<state_dir>/receipts``
+last, which stays optional. Receipt v2 names the signing key in
+``builder.keyid``, so a receipt from another key fails as
+``EVIDENCE_FOREIGN_KEY`` rather than as a tamper; a v1 receipt is refused unless
+``--allow-v1-receipt`` is passed. ``review-run`` decides ``ready`` or
+``blocked`` from those receipts and prints the paths it used.
+
 Commands that are specified but not implemented in this build raise
 ``NOT_IMPLEMENTED`` instead of pretending to work.
 """
@@ -16,12 +27,14 @@ Commands that are specified but not implemented in this build raise
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from . import config, evidence, manifest, verify, worktrees
 from .errors import ContractError
@@ -55,6 +68,18 @@ def _not_implemented(name: str) -> int:
     raise ContractError("NOT_IMPLEMENTED", f"`hermes gate {name}`")
 
 
+def _receipt_key_path(settings: config.Settings) -> Path:
+    """The host-shared key file: the configured path, else ``<state_dir>/receipt.key``."""
+    configured = (settings.evidence_key_file or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return settings.state_dir / evidence.RECEIPT_KEY_NAME
+
+
+def _receipt_key(settings: config.Settings, *, forbidden_roots: tuple[Path, ...] = ()) -> bytes:
+    return evidence.validate_key(_receipt_key_path(settings), forbidden_roots=forbidden_roots)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     root = config.hermes_root()
     settings = config.load_settings(root=root)
@@ -66,15 +91,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"state_dir         {settings.state_dir}")
     print(f"lock              {settings.lock_path}")
     print(f"receipts          {settings.receipts_dir}")
-    key = settings.evidence_key_file
-    if not key:
-        print("evidence_key      <unset> (verification receipts cannot be signed)")
-    else:
-        try:
-            evidence.validate_key(key)
-            print(f"evidence_key      {key} (usable)")
-        except ContractError as exc:
-            print(f"evidence_key      {key} ({exc})")
+    key = _receipt_key_path(settings)
+    try:
+        evidence.validate_key(key)
+        print(f"evidence_key      {key} (usable)")
+    except ContractError as exc:
+        print(f"evidence_key      {key} ({exc})")
     board = args.board or os.environ.get("HERMES_KANBAN_BOARD")
     if board:
         try:
@@ -97,7 +119,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_keygen(args: argparse.Namespace) -> int:
-    out = args.out or str(config.load_settings().state_dir / "receipt.key")
+    out = args.out or str(config.load_settings().state_dir / evidence.RECEIPT_KEY_NAME)
     path = evidence.keygen(out, force=args.force)
     print(f"created {path} (mode 0600, {evidence.KEY_MIN_BYTES} bytes)")
     return 0
@@ -119,11 +141,160 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def _head_sha(repo_root: Path) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
-    )
+def _git_field(repo_root: Path, rev: str) -> str:
+    proc = subprocess.run(["git", "-C", str(repo_root), "rev-parse", rev], capture_output=True, text=True, check=False)
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _manifest_digest(path: Path) -> str:
+    try:
+        return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ContractError("MANIFEST_MISSING", f"{path}: {exc}") from exc
+
+
+def receipt_dirs(args: argparse.Namespace, root: Path, settings: config.Settings) -> tuple[Path, ...]:
+    """Every directory this host may hold receipts in, deduplicated and ordered."""
+    candidates = [Path(item).expanduser() for item in (getattr(args, "evidence_dir", None) or ())]
+    from_env = (os.environ.get("HERMES_EVIDENCE_DIR") or "").strip()
+    if from_env:
+        candidates.append(Path(from_env).expanduser())
+    candidates.extend(evidence.profile_evidence_dirs(root))
+    candidates.append(settings.receipts_dir)
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            ordered.append(resolved)
+    return tuple(ordered)
+
+
+def collect_receipts(
+    dirs: Sequence[Path],
+    key: bytes,
+    *,
+    board: str = "",
+    task: str = "",
+    commit: str = "",
+    allow_legacy: bool = False,
+) -> dict[str, Any]:
+    """Verify every receipt in ``dirs``; report the accepted ones and every refusal."""
+    verified: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    for directory in dirs:
+        for path in evidence.read_receipts(directory):
+            try:
+                receipt, signature = evidence.read_receipt(path)
+            except ContractError as exc:
+                rejected.append({"path": str(path), "code": exc.code, "detail": exc.detail})
+                continue
+            fields = evidence.describe(receipt)
+            try:
+                evidence.check_receipt(receipt, signature, key, allow_legacy=allow_legacy, path=path)
+            except ContractError as exc:
+                rejected.append({**fields, "path": str(path), "code": exc.code, "detail": exc.detail})
+                continue
+            if board and fields["board"] != board:
+                continue
+            if task and fields["task"] != task:
+                continue
+            if commit and fields["commit"] != commit:
+                continue
+            verified.append({**fields, "path": str(path)})
+    verified.sort(key=lambda item: (item["board"], item["task"], item["preset"], item["path"]))
+    rejected.sort(key=lambda item: item["path"])
+    return {"dirs": [str(directory) for directory in dirs], "verified": verified, "rejected": rejected}
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    """Verify receipts across the profile evidence dirs; exit 1 if any is refused."""
+    root = config.hermes_root()
+    settings = config.load_settings(root=root)
+    key = _receipt_key(settings)
+    report = collect_receipts(
+        receipt_dirs(args, root, settings),
+        key,
+        board=(args.board or "").strip(),
+        task=(args.task or "").strip(),
+        commit=(args.head or "").strip(),
+        allow_legacy=args.allow_v1_receipt,
+    )
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        for item in report["verified"]:
+            print(f"verified {item['board']}/{item['task']} {item['preset']} {item['commit'][:12]} {item['path']}")
+        for item in report["rejected"]:
+            print(f"rejected {item['path']} {item['code']}: {item['detail']}")
+        for directory in report["dirs"]:
+            print(f"searched {directory}")
+        print(f"verified {len(report['verified'])}, rejected {len(report['rejected'])}")
+    return 1 if report["rejected"] else 0
+
+
+def cmd_review_run(args: argparse.Namespace) -> int:
+    """Decide ready/blocked from the receipts of one task at one commit."""
+    root = config.hermes_root()
+    settings = config.load_settings(root=root)
+    board = resolve_board(args.board)
+    loaded = load_board(board, settings, root)
+    task = (args.task or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not task:
+        raise ContractError("TASK_INVALID", "pass --task or set HERMES_KANBAN_TASK")
+    repo_root = Path(args.repo).expanduser() if args.repo else loaded.repo_root
+    commit = (args.head or "").strip() or _git_field(repo_root, "HEAD")
+    if not commit:
+        raise ContractError("WORKTREE_MISSING", f"cannot resolve HEAD in {repo_root}")
+    key = _receipt_key(settings)
+    report = collect_receipts(
+        receipt_dirs(args, root, settings),
+        key,
+        board=board,
+        task=task,
+        commit=commit,
+        allow_legacy=args.allow_v1_receipt,
+    )
+    required = tuple(args.require or sorted(loaded.presets))
+    findings: list[dict[str, Any]] = []
+    for preset in required:
+        candidates = [item for item in report["verified"] if item["preset"] == preset]
+        passing = [item for item in candidates if item["exit_code"] == 0]
+        if passing:
+            findings.append({"preset": preset, "status": "verified", "receipt": passing[0]["path"]})
+        else:
+            findings.append({"preset": preset, "status": "failing" if candidates else "missing", "receipt": None})
+    blocking = [item for item in report["rejected"] if item.get("board") == board and item.get("task") == task]
+    ready = all(item["status"] == "verified" for item in findings) and not blocking
+    decision = "ready" if ready else "blocked"
+    used = [item["receipt"] for item in findings if item["receipt"]]
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "decision": decision,
+                    "board": board,
+                    "task": task,
+                    "commit": commit,
+                    "required": list(required),
+                    "presets": findings,
+                    "receipts": used,
+                    "rejected": blocking,
+                    "dirs": report["dirs"],
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        print(f"decision {decision} for {board}/{task} at {commit}")
+        for item in findings:
+            suffix = f" {item['receipt']}" if item["receipt"] else ""
+            print(f"  {item['preset']:32} {item['status']}{suffix}")
+        for item in blocking:
+            print(f"  rejected {item['path']} ({item['code']})")
+        print("receipts " + (" ".join(used) if used else "<none>"))
+    return 0 if ready else 1
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -138,11 +309,15 @@ def cmd_verify(args: argparse.Namespace) -> int:
     task = (args.task or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if not task:
         raise ContractError("TASK_INVALID", "pass --task or set HERMES_KANBAN_TASK")
-    profile = (args.profile or os.environ.get("HERMES_PROFILE") or "builder").strip()
+    profile = (args.profile or os.environ.get("HERMES_PROFILE") or "").strip()
+    if not profile:
+        raise ContractError("PROFILE_REQUIRED", "pass --profile or set HERMES_PROFILE")
     repo_root = Path(args.repo).expanduser() if args.repo else loaded.repo_root
-    if not settings.evidence_key_file:
-        raise ContractError("RECEIPT_KEY_UNAVAILABLE", "set HERMES_GATE_EVIDENCE_KEY_FILE")
-    key = evidence.validate_key(settings.evidence_key_file, forbidden_roots=(repo_root,))
+    key = _receipt_key(settings, forbidden_roots=(repo_root,))
+    commit = _git_field(repo_root, "HEAD")
+    tree = _git_field(repo_root, "HEAD^{tree}")
+    if not commit or not tree:
+        raise ContractError("WORKTREE_MISSING", f"cannot read HEAD in {repo_root}")
 
     result = verify.run_preset(
         preset,
@@ -156,22 +331,29 @@ def cmd_verify(args: argparse.Namespace) -> int:
         default_timeout_seconds=settings.cmd_timeout_seconds,
     )
     receipt = evidence.build_receipt(
+        key=key,
         board=board,
         task=task,
-        head=_head_sha(repo_root),
         preset=preset.name,
+        checks=(preset.name,),
+        commit=commit,
+        tree=tree,
+        manifest_digest=_manifest_digest(manifest_path(board, root)),
         exit_code=result.exit_code,
+        timed_out=result.timed_out,
         started=result.started,
         ended=result.ended,
         runner=profile,
     )
-    path = evidence.write_receipt(settings.receipts_dir, board, task, receipt, evidence.sign(key, receipt))
+    path = evidence.write_receipt(settings.receipts_dir, receipt, evidence.sign(key, receipt))
     print(
         json.dumps(
             {
                 "board": board,
                 "task": task,
                 "preset": preset.name,
+                "commit": commit,
+                "tree": tree,
                 "exit_code": result.exit_code,
                 "timed_out": result.timed_out,
                 "receipt": str(path),
@@ -253,8 +435,6 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     check.set_defaults(handler=cmd_check)
 
     for name, help_text in (
-        ("collect", "collect signed receipts for a head commit"),
-        ("review-run", "run the review harness for a task"),
         ("migrate-presets", "report presets orphaned between .conf and manifests"),
         ("approve-merge", "human-only TTY merge attestation"),
         ("harvest-check", "check that a merged task was harvested"),
@@ -320,6 +500,49 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     verify.add_argument("--profile", help="profile name for env_by_profile and the receipt runner field")
     verify.add_argument("--functional-only", action="store_true")
     verify.set_defaults(handler=cmd_verify)
+
+    collect = subs.add_parser(
+        "collect",
+        help="verify signed receipts across the profiles' evidence dirs",
+        description=(
+            "Verify every receipt this host can see and report the ones that hold. Directories: each "
+            "--evidence-dir, HERMES_EVIDENCE_DIR, <hermes_root>/profiles/<name>/evidence and, last, the "
+            "verify runner's <state_dir>/receipts, which stays optional. All of them are read with the one "
+            "host-shared key, so a receipt from another key fails as EVIDENCE_FOREIGN_KEY - a different "
+            "failure from a tampered payload - and a v1 receipt is refused unless the legacy flag is passed."
+        ),
+        epilog=(
+            "Legacy: a v1 receipt carries no builder.keyid, so its only check is the HMAC; pass "
+            f"{evidence.LEGACY_FLAG} to accept one and only for evidence written before v2."
+        ),
+    )
+    collect.add_argument("--board")
+    collect.add_argument("--task")
+    collect.add_argument("--head", help="only receipts for this commit")
+    collect.add_argument("--evidence-dir", action="append", default=[], help="extra evidence dir (repeatable)")
+    collect.add_argument("--allow-v1-receipt", action="store_true", help="accept pre-v2 receipts (HMAC only)")
+    collect.add_argument("--json", action="store_true", help="machine-readable report")
+    collect.set_defaults(handler=cmd_collect)
+
+    review_run = subs.add_parser(
+        "review-run",
+        help="decide ready/blocked from a task's receipts",
+        description=(
+            "Print the review decision for one task at one commit plus the receipt paths it used. Every "
+            "required preset needs a v2 receipt for that commit with exit code 0; a refused receipt that "
+            "names this board and task blocks the decision. Required presets default to the board manifest's "
+            "presets and can be narrowed with --require."
+        ),
+    )
+    review_run.add_argument("--board")
+    review_run.add_argument("--task")
+    review_run.add_argument("--head", help="commit to review (default: HEAD of --repo)")
+    review_run.add_argument("--repo", help="repo or worktree whose HEAD is reviewed")
+    review_run.add_argument("--require", action="append", default=[], help="preset that must pass (repeatable)")
+    review_run.add_argument("--evidence-dir", action="append", default=[], help="extra evidence dir (repeatable)")
+    review_run.add_argument("--allow-v1-receipt", action="store_true", help="accept pre-v2 receipts (HMAC only)")
+    review_run.add_argument("--json", action="store_true", help="machine-readable decision")
+    review_run.set_defaults(handler=cmd_review_run)
 
     allowlist = subs.add_parser("allowlist", help="diff the reviewer command allowlist (read-only)")
     allowlist.add_argument("--board")
