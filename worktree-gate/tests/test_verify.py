@@ -1,0 +1,332 @@
+"""Regression tests for the host-wide verification queue, timeouts and receipts.
+
+Every test drives the real machinery: a real subprocess, a real ``flock`` and a
+real SIGKILL. Nothing here mocks the system under test.
+"""
+
+import fcntl
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from worktree_gate import cli, evidence, manifest, verify
+from worktree_gate.errors import ContractError
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+
+
+def _preset(**kwargs: Any) -> manifest.Preset:
+    base: dict[str, Any] = {"name": "unit", "command": "true"}
+    base.update(kwargs)
+    return manifest.Preset(**base)
+
+
+def _pids_gone(pid, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _write_board(root: Path, repo: Path, slug: str, command: str, preset: str = "slow") -> None:
+    board_dir = root / "kanban" / "boards" / slug
+    board_dir.mkdir(parents=True)
+    (board_dir / "orchestration.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "board_slug": slug,
+                "repo_root": str(repo),
+                "base_ref": "refs/heads/main",
+                "presets": {preset: {"command": command, "timeout_seconds": 120}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _cli_env(home: Path, state: Path, key: Path) -> dict[str, str]:
+    return {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(home),
+        "HERMES_HOME": str(home),
+        "HERMES_GATE_STATE_DIR": str(state),
+        "HERMES_GATE_EVIDENCE_KEY_FILE": str(key),
+        "PYTHONPATH": str(PLUGIN_DIR),
+    }
+
+
+@pytest.mark.parametrize("boards", [("alpha", "alpha"), ("alpha", "beta")])
+def test_verify_serializes_on_the_host_lock(tmp_path, boards):
+    """Same board *and* different boards serialize: the queue is host-wide."""
+    home, state, repo = tmp_path / "hermes", tmp_path / "state", tmp_path / "repo"
+    repo.mkdir()
+    log = tmp_path / "order.log"
+    command = f"sh -c {shlex.quote(f'echo begin >> {log}; sleep 0.6; echo end >> {log}')}"
+    for slug in set(boards):
+        _write_board(home, repo, slug, command)
+    key = evidence.keygen(state / "receipt.key")
+    env = _cli_env(home, state, key)
+
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-m", "worktree_gate.cli", "verify", "slow", "--board", slug, "--task", f"t{i}"],
+            env=env,
+            cwd=str(PLUGIN_DIR),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for i, slug in enumerate(boards)
+    ]
+    outs = [proc.communicate(timeout=120) for proc in procs]
+
+    for proc, (out, err) in zip(procs, outs, strict=True):
+        assert proc.returncode == 0, (out, err)
+    summary = json.loads(outs[0][0])
+    assert summary["preset"] == "slow"
+    assert summary["exit_code"] == 0
+    assert summary["timed_out"] is False
+    assert Path(summary["receipt"]).is_file()
+    assert all(Path(item).is_file() for item in summary["raw_output_paths"])
+    assert log.read_text(encoding="utf-8").split() == ["begin", "end", "begin", "end"]
+    assert (state / "verify.lock").exists()
+    receipts = sorted((state / "receipts").glob("*.json"))
+    assert len(receipts) == len(boards)
+    for path in receipts:
+        stored, signature = evidence.read_receipt(path)
+        assert evidence.verify(evidence.validate_key(key), stored, signature)
+        assert stored["preset"] == "slow"
+
+
+def test_verify_runs_the_preset_in_the_repo_override(tmp_path):
+    home, state, repo, tree = tmp_path / "hermes", tmp_path / "state", tmp_path / "repo", tmp_path / "tree"
+    repo.mkdir()
+    tree.mkdir()
+    _write_board(home, repo, "alpha", "pwd", preset="where")
+    key = evidence.keygen(state / "receipt.key")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "worktree_gate.cli",
+            "verify",
+            "where",
+            "--board",
+            "alpha",
+            "--task",
+            "t1",
+            "--repo",
+            str(tree),
+        ],
+        env=_cli_env(home, state, key),
+        cwd=str(PLUGIN_DIR),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout)
+    assert Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8").strip() == str(tree)
+
+
+def test_lock_free_still_takes_the_host_lock_but_skips_the_preset_guard(tmp_path):
+    state = tmp_path / "state"
+    preset = _preset(name="free", command="true", lock_free=True)
+    result = verify.run_preset(
+        preset, board="alpha", task="t1", repo_root=tmp_path, state_dir=state, lock_timeout_seconds=5
+    )
+    assert result.exit_code == 0
+    assert (state / "verify.lock").exists()
+    assert not (state / "locks" / "free.lock").exists()
+
+
+def test_preset_guard_refuses_a_second_run_of_the_same_preset(tmp_path):
+    state = tmp_path / "state"
+    guard = state / "locks" / "unit.lock"
+    guard.parent.mkdir(parents=True)
+    holder = os.open(guard, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with pytest.raises(ContractError) as exc:
+            verify.run_preset(
+                _preset(), board="alpha", task="t1", repo_root=tmp_path, state_dir=state, lock_timeout_seconds=0.3
+            )
+        assert exc.value.code == "LOCK_TIMEOUT"
+        # the host lock was released on the way out, so nothing is wedged
+        released = os.open(state / "verify.lock", os.O_RDWR)
+        try:
+            fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(released)
+        free = verify.run_preset(
+            _preset(name="unit", command="true", lock_free=True),
+            board="alpha",
+            task="t1",
+            repo_root=tmp_path,
+            state_dir=state,
+            lock_timeout_seconds=0.3,
+        )
+        assert free.exit_code == 0
+    finally:
+        os.close(holder)
+
+
+def test_timeout_kills_the_whole_process_group(tmp_path):
+    state = tmp_path / "state"
+    pidfile = tmp_path / "child.pid"
+    script = f"sleep 30 & echo $! > {shlex.quote(str(pidfile))}; wait"
+    started = time.monotonic()
+    result = verify.run_preset(
+        _preset(command=f"sh -c {shlex.quote(script)}", timeout_seconds=1),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=state,
+        grace_seconds=0.5,
+    )
+    assert time.monotonic() - started < 20
+    assert result.timed_out is True
+    assert result.exit_code == 124
+    pid = int(pidfile.read_text(encoding="utf-8").strip())
+    assert _pids_gone(pid), f"grandchild {pid} survived the timeout"
+    out, err = result.output_paths
+    assert out.is_file() and err.is_file()
+
+
+def test_config_default_timeout_applies_when_the_preset_declares_none(tmp_path):
+    state = tmp_path / "state"
+    result = verify.run_preset(
+        _preset(command="sleep 30", timeout_seconds=0),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=state,
+        grace_seconds=0.5,
+        default_timeout_seconds=1,
+    )
+    assert result.timed_out is True
+    assert result.exit_code == 124
+
+
+def test_cleanup_hooks_run_and_are_killed_with_their_children(tmp_path):
+    state = tmp_path / "state"
+    marker, pidfile = tmp_path / "hook.marker", tmp_path / "hook.pid"
+    script = f"sleep 30 & echo $! > {shlex.quote(str(pidfile))}; echo ran > {shlex.quote(str(marker))}; wait"
+    result = verify.run_preset(
+        _preset(command="true", cleanup_hooks=(f"sh -c {shlex.quote(script)}",)),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=state,
+        hook_timeout_seconds=1,
+        grace_seconds=0.5,
+    )
+    assert result.exit_code == 0
+    assert marker.read_text(encoding="utf-8").strip() == "ran"
+    pid = int(pidfile.read_text(encoding="utf-8").strip())
+    assert _pids_gone(pid), f"hook child {pid} survived"
+    assert result.cleanup, "a timed-out cleanup hook must be reported"
+
+
+def test_child_env_is_an_allowlist(tmp_path):
+    state = tmp_path / "state"
+    child = "import json, os; print(json.dumps(dict(os.environ)))"
+    env = dict(os.environ, HERMES_TEST_SECRET="hunter2", MY_FLAG="on", OTHER_FLAG="off")
+    result = verify.run_preset(
+        _preset(
+            command=f"{shlex.quote(sys.executable)} -c {shlex.quote(child)}",
+            env_by_profile={"builder": ("MY_FLAG",)},
+        ),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=state,
+        env=env,
+        profile="builder",
+    )
+    dumped = json.loads(result.output_paths[0].read_text(encoding="utf-8"))
+    # /bin/sh (and the macOS loader) add a few variables of their own; none of
+    # them carries parent environment data.
+    shell_injected = {"PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"}
+    allowed = set(verify.SAFE_ENV) | {"HERMES_EVIDENCE_DIR", "MY_FLAG"} | shell_injected
+    assert set(dumped) <= allowed, set(dumped) - allowed
+    assert "HERMES_TEST_SECRET" not in dumped
+    assert "OTHER_FLAG" not in dumped
+    assert dumped["MY_FLAG"] == "on"
+    assert dumped["PWD"] == str(tmp_path)
+    assert dumped["HERMES_EVIDENCE_DIR"] == str(result.evidence_dir)
+    assert result.evidence_dir.is_dir()
+    assert all(Path(path).parent == result.evidence_dir for path in result.output_paths)
+
+
+def test_both_streams_are_drained_and_bounded(tmp_path):
+    state = tmp_path / "state"
+    child = "import sys; sys.stdout.write('a' * 200000); sys.stdout.flush(); sys.stderr.write('b' * 200000)"
+    result = verify.run_preset(
+        _preset(command=f"{shlex.quote(sys.executable)} -c {shlex.quote(child)}"),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=state,
+        max_capture_bytes=4096,
+    )
+    assert result.exit_code == 0
+    out, err = result.output_paths
+    assert out.stat().st_size == 4096
+    assert err.stat().st_size == 4096
+    assert out.read_bytes() == b"a" * 4096
+
+
+def test_receipt_survives_a_sigkill_mid_write(tmp_path):
+    receipts = tmp_path / "receipts"
+    key = evidence.keygen(tmp_path / "receipt.key")
+    code = f"""
+import os, signal, sys
+sys.path.insert(0, {str(PLUGIN_DIR)!r})
+from pathlib import Path
+from worktree_gate import evidence
+os.replace = lambda src, dst: os.kill(os.getpid(), signal.SIGKILL)
+key = evidence.validate_key({str(key)!r})
+receipt = evidence.build_receipt(board="demo", task="t1", head="c" * 40, preset="unit",
+                                 exit_code=0, started=1.0, ended=2.0, runner="builder")
+evidence.write_receipt(Path({str(receipts)!r}), "demo", "t1", receipt, evidence.sign(key, receipt))
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True)
+    assert proc.returncode == -signal.SIGKILL, proc.stderr
+    published = list(receipts.glob("*.json")) if receipts.exists() else []
+    assert published == [], "a killed publish must never leave a receipt-shaped file"
+    for path in receipts.iterdir() if receipts.exists() else []:
+        assert not path.name.endswith(".json"), f"{path.name} looks like a published receipt"
+    # A killed process may leave its staging file, but that file is never
+    # addressed as a receipt: readers glob *.json only.
+    assert all(path.suffix == ".tmp" for path in receipts.iterdir())
+
+
+def test_receipt_publish_is_one_rename_and_leaves_no_temp(tmp_path):
+    key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
+    receipt = evidence.build_receipt(
+        board="demo", task="t1", head="d" * 40, preset="unit", exit_code=0, started=1.0, ended=2.0, runner="builder"
+    )
+    target = evidence.write_receipt(tmp_path / "receipts", "demo", "t1", receipt, evidence.sign(key, receipt))
+    assert sorted(p.name for p in target.parent.iterdir()) == [target.name]
+    stored, signature = evidence.read_receipt(target)
+    assert evidence.verify(key, stored, signature)
+
+
+def test_verify_help_documents_queue_allowlist_and_grace(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["verify", "--help"])
+    out = capsys.readouterr().out
+    for needle in ("host-wide", "SAFE_ENV", "SIGKILL", "grace", "cleanup_hooks", "lock_free"):
+        assert needle in out, needle

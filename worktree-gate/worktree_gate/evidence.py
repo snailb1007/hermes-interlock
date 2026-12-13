@@ -13,6 +13,7 @@ import json
 import os
 import secrets
 import stat
+import tempfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -90,14 +91,44 @@ def build_receipt(
     }
 
 
+def _fsync_dir(path: Path) -> None:
+    """Best-effort directory fsync so the rename itself survives a power loss."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:  # pragma: no cover - platform without directory FDs
+        return
+    try:
+        os.fsync(fd)
+    except OSError:  # pragma: no cover - some filesystems refuse fsync on dirs
+        pass
+    finally:
+        os.close(fd)
+
+
 def write_receipt(receipts_dir: Path, board: str, task: str, receipt: Mapping[str, Any], signature: str) -> Path:
-    """Atomically store one receipt; the file name is stable per (board, task, head, preset)."""
+    """Atomically store one receipt; the file name is stable per (board, task, head, preset).
+
+    The body is staged in a ``.tmp`` file that never matches the ``*.json``
+    receipt glob, flushed to disk, then published with one ``os.replace``. A
+    process killed at any point leaves either no receipt or a complete one.
+    """
+    receipts_dir = Path(receipts_dir)
     receipts_dir.mkdir(parents=True, exist_ok=True)
     target = receipts_dir / f"{board}--{task}--{receipt['head'][:12]}--{receipt['preset']}.json"
-    tmp = target.with_suffix(".json.tmp")
     body = {"receipt": dict(receipt), "signature": signature}
-    tmp.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp.replace(target)
+    payload = json.dumps(body, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=receipts_dir, prefix=f".{target.stem}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+        _fsync_dir(receipts_dir)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return target
 
 

@@ -1,5 +1,14 @@
 """``hermes gate <subcommand>`` and the standalone ``hermes-gate`` console script.
 
+``verify`` is the only command that executes board code, and it does so on a
+single host-wide queue: one ``flock`` on ``<state_dir>/verify.lock`` serialises
+every verification across every board (``lock_free`` skips only the per-preset
+guard, never that host lock), the child environment is reduced to ``SAFE_ENV``
+plus ``HERMES_EVIDENCE_DIR``, and each run is supervised as a process group so a
+timeout kills the whole group (SIGTERM, then SIGKILL after a grace period).
+Both output streams are captured into the run's evidence directory, and the
+signed receipt is published atomically.
+
 Commands that are specified but not implemented in this build raise
 ``NOT_IMPLEMENTED`` instead of pretending to work.
 """
@@ -7,12 +16,14 @@ Commands that are specified but not implemented in this build raise
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from . import config, evidence, manifest, worktrees
+from . import config, evidence, manifest, verify, worktrees
 from .errors import ContractError
 
 BOARDS_SUBDIR = ("kanban", "boards")
@@ -108,12 +119,71 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _head_sha(repo_root: Path) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
 def cmd_verify(args: argparse.Namespace) -> int:
-    settings = config.load_settings()
-    loaded = load_board(resolve_board(args.board), settings)
-    if args.preset not in loaded.presets:
+    """Run one preset on the host-wide queue and publish a signed receipt."""
+    root = config.hermes_root()
+    settings = config.load_settings(root=root)
+    board = resolve_board(args.board)
+    loaded = load_board(board, settings, root)
+    preset = loaded.presets.get(args.preset)
+    if preset is None:
         raise ContractError("PRESET_UNKNOWN", args.preset)
-    return _not_implemented("verify")
+    task = (args.task or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not task:
+        raise ContractError("TASK_INVALID", "pass --task or set HERMES_KANBAN_TASK")
+    profile = (args.profile or os.environ.get("HERMES_PROFILE") or "builder").strip()
+    repo_root = Path(args.repo).expanduser() if args.repo else loaded.repo_root
+    if not settings.evidence_key_file:
+        raise ContractError("RECEIPT_KEY_UNAVAILABLE", "set HERMES_GATE_EVIDENCE_KEY_FILE")
+    key = evidence.validate_key(settings.evidence_key_file, forbidden_roots=(repo_root,))
+
+    result = verify.run_preset(
+        preset,
+        board=board,
+        task=task,
+        repo_root=repo_root,
+        state_dir=settings.state_dir,
+        lock_timeout_seconds=settings.lock_timeout_seconds,
+        extra_safe_env=settings.extra_safe_env,
+        profile=profile,
+        default_timeout_seconds=settings.cmd_timeout_seconds,
+    )
+    receipt = evidence.build_receipt(
+        board=board,
+        task=task,
+        head=_head_sha(repo_root),
+        preset=preset.name,
+        exit_code=result.exit_code,
+        started=result.started,
+        ended=result.ended,
+        runner=profile,
+    )
+    path = evidence.write_receipt(settings.receipts_dir, board, task, receipt, evidence.sign(key, receipt))
+    print(
+        json.dumps(
+            {
+                "board": board,
+                "task": task,
+                "preset": preset.name,
+                "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
+                "receipt": str(path),
+                "raw_output_paths": [str(item) for item in result.output_paths],
+                "cleanup": list(result.cleanup),
+            },
+            sort_keys=True,
+        )
+    )
+    if result.timed_out:
+        raise ContractError("COMMAND_TIMEOUT", f"{preset.name}: {result.evidence_dir}")
+    return result.exit_code
 
 
 def cmd_allowlist(args: argparse.Namespace) -> int:
@@ -223,10 +293,31 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     heal.add_argument("--repo", help="repo root (default: the manifest repo_root, else the current git work tree)")
     heal.set_defaults(handler=cmd_heal)
 
-    verify = subs.add_parser("verify", help="run one preset under the host-wide lock")
+    verify = subs.add_parser(
+        "verify",
+        help="run one preset under the host-wide lock",
+        description=(
+            "Run one board preset on the host-wide verification queue. The queue is one flock on the shared "
+            "state_dir (HERMES_GATE_STATE_DIR), not one per board, so every verify run serialises host-wide: "
+            "two boards cannot build at the same time. A lock_free preset still takes that host lock; the flag "
+            "only skips the per-preset concurrency guard."
+        ),
+        epilog=(
+            "Child environment: only SAFE_ENV names, the host's extra_safe_env and the preset's env_by_profile "
+            "allowlist are inherited, plus HERMES_EVIDENCE_DIR; agent tokens and other secrets never reach the "
+            "build. Timeout: preset timeout_seconds (0 means none) sends SIGTERM to the whole process group, then "
+            "SIGKILL after a grace period, and the direct child is always reaped, so no orphan or zombie survives. "
+            "cleanup_hooks run after the preset under the same supervision. Stdout and stderr are drained, bounded "
+            "and reported as raw_output_paths; the signed receipt is written atomically (tmp + rename)."
+        ),
+    )
     verify.add_argument("preset")
     verify.add_argument("--board")
     verify.add_argument("--task")
+    verify.add_argument(
+        "--repo", help="tree to run the preset in (default: the manifest repo_root, e.g. a task worktree)"
+    )
+    verify.add_argument("--profile", help="profile name for env_by_profile and the receipt runner field")
     verify.add_argument("--functional-only", action="store_true")
     verify.set_defaults(handler=cmd_verify)
 
