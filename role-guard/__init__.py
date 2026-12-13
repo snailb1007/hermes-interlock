@@ -1,13 +1,16 @@
 """role-guard: two-tier ``pre_tool_call`` policy for multi-profile Hermes hosts.
 
 Tier 1 protects the orchestration contract for every profile (including the
-operator profile) and ignores the kill switch; tier 2 is the declarative
-per-profile role policy and can be disabled with ``ROLE_GUARD_DISABLE``.
+operator profile) and ignores the kill switch; tier 2 is the declarative,
+config-driven role policy (``roles.<role>.profiles`` + ``mode``) and can be
+disabled with ``ROLE_GUARD_DISABLE``. Profiles that are not mapped to a role are
+denied, so the guard never silently allows a host's own agent names.
 """
 
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -21,6 +24,9 @@ PLUGIN_ID = "role-guard"
 _SETTING_KEYS = (
     "enabled",
     "shared_config_path",
+    "roles",
+    "unmapped_profile_policy",
+    "strict_config",
     "worker_profiles",
     "operator_profiles",
     "orchestrator_write_globs",
@@ -38,7 +44,12 @@ _SETTING_KEYS = (
     "role_overrides",
 )
 
+#: Sentinel default for ``get_config``: the host returns this exact object when the
+#: plugin config does not set the key, so it never enters the settings mapping.
+_UNSET = object()
+
 _policy: Policy | None = None
+_announced: set[str] = set()
 
 
 def profile_name(env: Mapping[str, str] | None = None) -> str:
@@ -67,15 +78,20 @@ def load_shared(path: Path | None) -> dict[str, Any]:
 
 
 def read_settings(ctx: Any) -> dict[str, Any]:
-    """Read this plugin's settings; the shared YAML is authoritative for security keys."""
+    """Read this plugin's settings; the shared YAML is authoritative for security keys.
+
+    ``PluginContext.get_config`` returns the caller's ``default`` when the host
+    config does not set a key, so only explicitly-set keys may enter the mapping:
+    a sentinel default keeps ``Config()`` defaults from masquerading as host
+    configuration (that is what makes a config-less host ``CONFIG_INVALID``).
+    """
     settings: dict[str, Any] = {}
-    defaults = Config()
     for key in _SETTING_KEYS:
         try:
-            value = ctx.get_config(key, getattr(defaults, key))
+            value = ctx.get_config(key, _UNSET)
         except Exception:  # pragma: no cover - rejected config path
             continue
-        if value is not None:
+        if value is not None and value is not _UNSET:
             settings[key] = value
     shared = load_shared(_shared_path(ctx, settings))
     for key in _SETTING_KEYS:
@@ -89,20 +105,40 @@ def build_policy(ctx: Any = None, env: Mapping[str, str] | None = None) -> Polic
     return Policy(Config.from_mapping(settings), root=hermes_root(), env=env)
 
 
+def _announce(policy: Policy) -> None:
+    """Surface config warnings/errors once per process; the hook itself stays silent."""
+    messages = list(policy.config.config_warnings) + [
+        f"[{error.code}] {error.message}" for error in policy.config.config_errors
+    ]
+    for message in messages:
+        if message in _announced:
+            continue
+        _announced.add(message)
+        print(f"role-guard: warning: {message}", file=sys.stderr)
+
+
 def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> dict[str, str] | None:
     if _policy is None:  # pragma: no cover - register() always runs first
         return None
-    decision: Decision = _policy.evaluate(
-        tool_name, args if isinstance(args, dict) else {}, profile_name(), env=os.environ
-    )
+    profile = profile_name()
+    try:
+        decision: Decision = _policy.evaluate(
+            tool_name, args if isinstance(args, dict) else {}, profile, env=os.environ
+        )
+    except Exception as exc:  # fail closed: a broken policy must never open the gate
+        return {
+            "action": "block",
+            "message": f"role-guard ({profile}): [POLICY_ERROR] {type(exc).__name__}: {exc}",
+        }
     if decision.allowed:
         return None
-    return {"action": "block", "message": f"role-guard ({profile_name()}): [{decision.code}] {decision.reason}"}
+    return {"action": "block", "message": f"role-guard ({profile}): [{decision.code}] {decision.reason}"}
 
 
 def register(ctx: Any) -> None:
     global _policy
     _policy = build_policy(ctx)
+    _announce(_policy)
     hook = getattr(ctx, "register_hook", None)
     if hook is None:  # pragma: no cover - host without hooks
         return
