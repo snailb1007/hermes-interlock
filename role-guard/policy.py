@@ -1,13 +1,22 @@
-"""Two-tier ``pre_tool_call`` policy.
+"""Two-tier ``pre_tool_call`` policy, role-based and host-agnostic.
 
 Tier 1 (``always_enforced``) protects the orchestration contract itself —
 evidence, gate code, gated task titles, operator-only actions, env overrides,
-board database writes, and the workspace boundary. It runs for *every* profile,
+board-database writes, and the workspace boundary. It runs for *every* profile,
 including operator profiles, and is not covered by the kill switch.
 
-Tier 2 (role policy) is the declarative per-profile part: orchestrator docs-only,
-scout scratch-only, reviewer read-only, builder no-push. It is skipped when
-``ROLE_GUARD_DISABLE``/``FLOW_GUARD_DISABLE`` is truthy.
+Tier 2 (role policy) is declarative: ``roles.<role>`` names the profiles that
+carry the role and what the role may do (``mode`` rw/readonly/docs_only,
+``scratch_only``, ``allow_push``, ``worktree_boundary``, ``allowed_runners``).
+``role_of(profile)`` is the only profile→role resolution; every decision below
+branches on the role, never on a profile name. Profile names appear in exactly
+one place: ``LEGACY_ROLES``, the default mapping compiled when the deprecated
+``worker_profiles`` / ``operator_profiles`` keys are present.
+
+A profile that is neither an operator profile nor mapped to a role is denied
+with ``UNMAPPED_PROFILE`` (fail closed, and not affected by the kill switch). A
+config carrying neither ``roles`` nor the legacy keys is a ``CONFIG_INVALID``
+block on every call instead of a half-understood policy.
 """
 
 from __future__ import annotations
@@ -16,7 +25,7 @@ import fnmatch
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +62,17 @@ SERENA_MUTATORS = re.compile(
     r"(?:serena[._-])?(?:replace|insert|delete|rename|write|create|edit)\w*_symbol", re.IGNORECASE
 )
 
+#: Placeholder expanded to the (escaped) host root at compile time. Anchoring
+#: control patterns to it is what keeps a module's own source tree writable:
+#: ``worktree_gate`` only means "gate code" inside the host's tree, not inside any
+#: repository that happens to be checked out.
+HERMES_ROOT_TOKEN = "{hermes_root}"
+
+#: Control files are installed either at the host root or under a profile home
+#: (``HERMES_HOME=<root>/profiles/<name>``, the layout of a multi-profile host).
+#: Patterns anchored here cover both and still cannot match a repo checkout.
+PROFILE_ANCHOR = HERMES_ROOT_TOKEN + r"(?:/profiles/[^/]+)?"
+
 DEFAULT_ALWAYS_CONTROL = (
     r"orchestration\.json$",
     r"orchestration\.schema\.json$",
@@ -60,18 +80,48 @@ DEFAULT_ALWAYS_CONTROL = (
     r"(?:^|/)(?:role-guard|worktree-gate)\.yaml$",
 )
 DEFAULT_WORKER_CONTROL = (
-    r"(?:^|/)(?:plugins|hooks|scripts|skills|schemas|kanban)(?:/|$)",
-    r"(?:^|/)hermes-agent(?:/|$)",
-    r"(?:^|/)(?:SOUL\.md|auth\.json|\.env)$",
-    r"(?:^|/)config\.yaml$",
-    r"(?:^|/)bin(?:/|$)",
+    PROFILE_ANCHOR + r"/(?:plugins|hooks|scripts|skills|schemas|kanban)(?:/|$)",
+    PROFILE_ANCHOR + r"/hermes-agent(?:/|$)",
+    PROFILE_ANCHOR + r"/(?:SOUL\.md|auth\.json|\.env)$",
+    PROFILE_ANCHOR + r"/config\.yaml$",
+    PROFILE_ANCHOR + r"/bin(?:/|$)",
 )
 DEFAULT_CONTROL_CODE = (
-    r"(?:^|/)worktree_gate(?:/|$)",
-    r"(?:^|/)plugins/(?:role-guard|worktree-gate|flow-guard)(?:/|$)",
-    r"(?:^|/)scripts/orchestration_(?:control|guard)\.py$",
-    r"(?:^|/)bin/(?:hermes-gate|orchestration-preflight)$",
+    # Host-installed gate code, whatever the plugin directory is called.
+    PROFILE_ANCHOR + r"/worktree_gate(?:/|$)",
+    PROFILE_ANCHOR + r"/plugins/(?:[^/]+/)*worktree_gate(?:/|$)",
+    PROFILE_ANCHOR + r"/plugins/(?:role-guard|worktree-gate|flow-guard)(?:/|$)",
+    PROFILE_ANCHOR + r"/scripts/orchestration_(?:control|guard)\.py$",
+    PROFILE_ANCHOR + r"/bin/(?:hermes-gate|orchestration-preflight)$",
 )
+
+#: ``rw`` lets a role write freely, ``docs_only`` restricts it to its globs,
+#: ``readonly`` denies every write. An override may only move towards ``readonly``.
+MODE_RANK = {"readonly": 0, "docs_only": 1, "rw": 2}
+ROLE_MODES = frozenset(MODE_RANK)
+ROLE_KEYS = frozenset(
+    {"profiles", "mode", "write_globs", "scratch_only", "allow_push", "worktree_boundary", "allowed_runners"}
+)
+OVERRIDE_KEYS = frozenset({"mode", "allow_push"})
+UNMAPPED_POLICIES = frozenset({"deny", "legacy", "warn"})
+LEGACY_KEYS = ("worker_profiles", "operator_profiles")
+
+#: The pre-M1 behaviour, compiled only when the deprecated keys are present.
+#: This is the single place where profile names may appear in the engine;
+#: ``from_settings`` names the legacy settings whose values fill the role.
+LEGACY_ROLES: Mapping[str, Mapping[str, Any]] = {
+    "orchestrator": {
+        "mode": "docs_only",
+        "worktree_boundary": False,
+        "from_settings": ("orchestrator_write_globs",),
+    },
+    "scout": {"mode": "rw", "scratch_only": True, "worktree_boundary": False},
+    "builder": {"mode": "rw"},
+    "reviewer": {"mode": "readonly", "from_settings": ("reviewer_allowed_runners",)},
+}
+#: Legacy setting -> Role field it fills.
+LEGACY_SETTING_FIELDS = {"orchestrator_write_globs": "write_globs", "reviewer_allowed_runners": "allowed_runners"}
+IMPLICIT_WORKER_ROLE = "worker"
 
 
 @dataclass(frozen=True)
@@ -91,10 +141,56 @@ def _deny(code: str, reason: str) -> Decision:
     return Decision(allowed=False, code=code, reason=reason)
 
 
+@dataclass(frozen=True)
+class ConfigError:
+    """A load-time configuration problem; the guard blocks while one exists."""
+
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class Role:
+    """What one role may do. Decisions read this, never a profile name."""
+
+    name: str
+    mode: str = "rw"
+    profiles: tuple[str, ...] = ()
+    write_globs: tuple[str, ...] = ()
+    scratch_only: bool = False
+    allow_push: bool = False
+    worktree_boundary: bool = True
+    allowed_runners: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    #: True for the deprecated implicit-worker fallback: it can write like an rw
+    #: role but is not a code-writing role, so symbol mutators stay closed.
+    implicit: bool = False
+
+
+def _str_tuple(value: Any) -> tuple[str, ...]:
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        return ()
+    return tuple(str(item).strip() for item in value if str(item).strip())
+
+
+def _runners(value: Any) -> Mapping[str, Sequence[str]]:
+    if not isinstance(value, Mapping):
+        return {}
+    compiled: dict[str, Sequence[str]] = {}
+    for binary, subcommands in value.items():
+        name = str(binary).strip()
+        if name:
+            compiled[name] = _str_tuple(subcommands) or ("*",)
+    return compiled
+
+
 @dataclass
 class Config:
     enabled: bool = True
     shared_config_path: str = ""
+    roles: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    unmapped_profile_policy: str = "deny"
+    strict_config: bool = False
+    # Deprecated: compiled into LEGACY_ROLES / an implicit worker role.
     worker_profiles: tuple[str, ...] = ("orchestrator", "scout", "builder", "reviewer")
     operator_profiles: tuple[str, ...] = ("default",)
     orchestrator_write_globs: tuple[str, ...] = (".planning/**",)
@@ -123,15 +219,19 @@ class Config:
         }
     )
     role_overrides: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    # Compiled at load; never read from the settings mapping.
+    compiled_roles: Mapping[str, Role] = field(default_factory=dict)
+    profile_roles: Mapping[str, str] = field(default_factory=dict)
+    config_errors: tuple[ConfigError, ...] = ()
+    config_warnings: tuple[str, ...] = ()
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> Config:
         """Build a config from a settings mapping, ignoring unknown keys."""
         cfg = cls()
-        if not data:
-            return cfg
-        for key, value in data.items():
-            if not hasattr(cfg, key) or value is None:
+        raw = {key: value for key, value in dict(data or {}).items() if value is not None}
+        for key, value in raw.items():
+            if key not in _INPUT_KEYS or not hasattr(cfg, key):
                 continue
             current = getattr(cfg, key)
             if isinstance(current, tuple) and isinstance(value, (list, tuple)):
@@ -140,7 +240,272 @@ class Config:
                 setattr(cfg, key, dict(value))
             else:
                 setattr(cfg, key, value)
+        cfg._compile(raw)
         return cfg
+
+    # ------------------------------------------------------------- compiling
+    def _compile(self, raw: Mapping[str, Any]) -> None:
+        """Turn ``roles`` (or the legacy keys) into one profile→role map plus errors."""
+        errors: list[ConfigError] = []
+        warnings: list[str] = []
+
+        policy = str(self.unmapped_profile_policy or "deny").strip().lower()
+        if self.strict_config:
+            unknown_keys = sorted(str(key) for key in raw if key not in _INPUT_KEYS)
+            if unknown_keys:
+                errors.append(ConfigError("CONFIG_INVALID", f"strict_config: unknown setting(s) {unknown_keys}."))
+        if policy not in UNMAPPED_POLICIES:
+            errors.append(
+                ConfigError(
+                    "CONFIG_INVALID",
+                    f"unmapped_profile_policy must be one of {sorted(UNMAPPED_POLICIES)}, "
+                    f"not {self.unmapped_profile_policy!r}.",
+                )
+            )
+            policy = "deny"
+        self.unmapped_profile_policy = policy
+        if policy != "deny":
+            warnings.append(
+                f"unmapped_profile_policy: {policy} lets a profile without a role write as an implicit worker role; "
+                "map every profile in roles.<role>.profiles to keep the guard closed."
+            )
+
+        roles_raw = raw.get("roles")
+        legacy_keys = [key for key in LEGACY_KEYS if key in raw]
+        roles: dict[str, Role] = {}
+        if isinstance(roles_raw, Mapping) and roles_raw:
+            roles = self._compile_roles(roles_raw, errors)
+        elif roles_raw is None or (isinstance(roles_raw, Mapping) and not roles_raw):
+            if legacy_keys:
+                roles = self._compile_legacy(errors, warnings)
+            else:
+                errors.append(
+                    ConfigError(
+                        "CONFIG_INVALID",
+                        "no role configuration: set roles.<role>.profiles (preferred) or the deprecated "
+                        "worker_profiles/operator_profiles keys in <hermes_root>/role-guard.yaml.",
+                    )
+                )
+        else:
+            errors.append(
+                ConfigError("CONFIG_INVALID", "roles must be a mapping of role name -> {profiles, mode, ...}.")
+            )
+
+        profile_roles: dict[str, str] = {}
+        for name, role in roles.items():
+            for profile in role.profiles:
+                if profile in profile_roles:
+                    errors.append(
+                        ConfigError(
+                            "CONFIG_INVALID",
+                            f"profile {profile!r} is mapped to two roles ({profile_roles[profile]!r} and "
+                            f"{name!r}); a profile carries exactly one role.",
+                        )
+                    )
+                    continue
+                profile_roles[profile] = name
+
+        operator_profiles = _str_tuple(self.operator_profiles)
+        for profile in operator_profiles:
+            if profile in profile_roles:
+                errors.append(
+                    ConfigError(
+                        "CONFIG_INVALID",
+                        f"profile {profile!r} is both an operator profile and mapped to role "
+                        f"{profile_roles[profile]!r}; operator profiles only get the always_enforced tier.",
+                    )
+                )
+
+        self.operator_profiles = operator_profiles
+        self.compiled_roles = roles
+        self.profile_roles = profile_roles
+        self.role_overrides = self._compile_overrides(profile_roles, roles, errors)
+        self.config_errors = tuple(errors)
+        self.config_warnings = tuple(warnings)
+
+    def _compile_roles(self, roles_raw: Mapping[Any, Any], errors: list[ConfigError]) -> dict[str, Role]:
+        compiled: dict[str, Role] = {}
+        for raw_name, spec in roles_raw.items():
+            name = str(raw_name).strip()
+            if not name:
+                errors.append(ConfigError("CONFIG_INVALID", "roles has an empty role name."))
+                continue
+            if not isinstance(spec, Mapping):
+                errors.append(
+                    ConfigError("CONFIG_INVALID", f"roles.{name} must be a mapping with `profiles` and `mode`.")
+                )
+                continue
+            unknown = sorted(str(key) for key in spec if key not in ROLE_KEYS)
+            if unknown:
+                errors.append(
+                    ConfigError(
+                        "CONFIG_INVALID",
+                        f"roles.{name} has unknown key(s) {unknown}; allowed: {sorted(ROLE_KEYS)}.",
+                    )
+                )
+            profiles = _str_tuple(spec.get("profiles"))
+            if not profiles:
+                errors.append(ConfigError("CONFIG_INVALID", f"roles.{name}.profiles must list at least one profile."))
+            mode = str(spec.get("mode") or "").strip()
+            if mode not in ROLE_MODES:
+                errors.append(
+                    ConfigError(
+                        "CONFIG_INVALID",
+                        f"roles.{name}.mode must be one of {sorted(ROLE_MODES)}, not {spec.get('mode')!r}.",
+                    )
+                )
+                mode = "rw"
+            compiled[name] = Role(
+                name=name,
+                mode=mode,
+                profiles=profiles,
+                write_globs=_str_tuple(spec.get("write_globs")),
+                scratch_only=bool(spec.get("scratch_only", False)),
+                allow_push=bool(spec.get("allow_push", False)),
+                worktree_boundary=bool(spec.get("worktree_boundary", True)),
+                allowed_runners=_runners(spec.get("allowed_runners")),
+            )
+        return compiled
+
+    def _compile_legacy(self, errors: list[ConfigError], warnings: list[str]) -> dict[str, Role]:
+        """Compile the deprecated keys into today's mapping (M1 backward compatibility)."""
+        compiled: dict[str, Role] = {}
+        for name, spec in LEGACY_ROLES.items():
+            extra: dict[str, Any] = {}
+            for setting in spec.get("from_settings", ()):
+                field_name = LEGACY_SETTING_FIELDS[setting]
+                value = getattr(self, setting, None)
+                extra[field_name] = _str_tuple(value) if field_name == "write_globs" else _runners(value)
+            compiled[name] = Role(
+                name=name,
+                mode=str(spec["mode"]),
+                scratch_only=bool(spec.get("scratch_only", False)),
+                worktree_boundary=bool(spec.get("worktree_boundary", True)),
+                **extra,
+            )
+        workers = _str_tuple(self.worker_profiles)
+        if not workers:
+            errors.append(
+                ConfigError(
+                    "CONFIG_INVALID",
+                    "worker_profiles is empty: no profile is mapped to a role. Set roles.<role>.profiles "
+                    "or list the worker profiles.",
+                )
+            )
+        implicit: list[str] = []
+        for profile in workers:
+            if profile in compiled:
+                compiled[profile] = replace(compiled[profile], profiles=(profile,))
+            else:
+                implicit.append(profile)
+        if implicit:
+            compiled[IMPLICIT_WORKER_ROLE] = Role(
+                name=IMPLICIT_WORKER_ROLE,
+                mode="rw",
+                profiles=tuple(implicit),
+                worktree_boundary=False,
+                implicit=True,
+            )
+        warnings.append(
+            "worker_profiles/operator_profiles are deprecated: use roles.<role>.profiles. The legacy keys "
+            "compile into the built-in default mapping and go away no earlier than two minor releases after "
+            "the roles block ships."
+        )
+        return compiled
+
+    def _compile_overrides(
+        self,
+        profile_roles: Mapping[str, str],
+        roles: Mapping[str, Role],
+        errors: list[ConfigError],
+    ) -> dict[str, Mapping[str, Any]]:
+        """Keep only tightening overrides; a widening one is a config error."""
+        stored: dict[str, Mapping[str, Any]] = {}
+        for raw_profile, spec in dict(self.role_overrides or {}).items():
+            profile = str(raw_profile).strip()
+            role_name = profile_roles.get(profile)
+            if role_name is None:
+                errors.append(
+                    ConfigError(
+                        "CONFIG_INVALID",
+                        f"role_overrides.{profile} targets a profile with no role; overrides may only tighten "
+                        "an existing role.",
+                    )
+                )
+                continue
+            if not isinstance(spec, Mapping):
+                errors.append(ConfigError("CONFIG_INVALID", f"role_overrides.{profile} must be a mapping."))
+                continue
+            unknown = sorted(str(key) for key in spec if key not in OVERRIDE_KEYS)
+            if unknown:
+                errors.append(
+                    ConfigError(
+                        "CONFIG_INVALID",
+                        f"role_overrides.{profile} has unknown key(s) {unknown}; allowed: {sorted(OVERRIDE_KEYS)}.",
+                    )
+                )
+            role = roles[role_name]
+            entry: dict[str, Any] = {}
+            if "mode" in spec:
+                mode = str(spec["mode"]).strip()
+                if mode not in ROLE_MODES:
+                    errors.append(
+                        ConfigError(
+                            "CONFIG_INVALID",
+                            f"role_overrides.{profile}.mode must be one of {sorted(ROLE_MODES)}, not {spec['mode']!r}.",
+                        )
+                    )
+                elif MODE_RANK[mode] > MODE_RANK[role.mode]:
+                    errors.append(
+                        ConfigError(
+                            "OVERRIDE_WIDENS",
+                            f"role_overrides.{profile} widens mode {role.mode!r}->{mode!r}; overrides may only "
+                            "tighten (rw > docs_only > readonly).",
+                        )
+                    )
+                else:
+                    entry["mode"] = mode
+            if "allow_push" in spec:
+                allow_push = bool(spec["allow_push"])
+                if allow_push and not role.allow_push:
+                    errors.append(
+                        ConfigError(
+                            "OVERRIDE_WIDENS",
+                            f"role_overrides.{profile} enables allow_push but role {role.name!r} does not "
+                            "allow pushing.",
+                        )
+                    )
+                else:
+                    entry["allow_push"] = allow_push
+            if entry:
+                stored[profile] = entry
+        return stored
+
+
+_INPUT_KEYS = frozenset(
+    {
+        "enabled",
+        "shared_config_path",
+        "roles",
+        "unmapped_profile_policy",
+        "strict_config",
+        "worker_profiles",
+        "operator_profiles",
+        "orchestrator_write_globs",
+        "scratch_roots",
+        "always_control_patterns",
+        "worker_control_patterns",
+        "protected_control_code_patterns",
+        "protected_read_patterns",
+        "protected_db_patterns",
+        "guarded_env_patterns",
+        "operator_only_commands",
+        "gated_title_prefixes",
+        "enforce_worktree_boundary",
+        "reviewer_allowed_runners",
+        "role_overrides",
+    }
+)
 
 
 def _norm(path: str) -> str:
@@ -177,14 +542,19 @@ class Policy:
         self.config = config
         self.root = Path(root) if root else hermes_root()
         self.env = dict(os.environ if env is None else env)
-        self._always = [re.compile(p) for p in config.always_control_patterns]
-        self._worker = [re.compile(p) for p in config.worker_control_patterns]
-        self._code = [re.compile(p) for p in config.protected_control_code_patterns]
+        self._always = self._compile(config.always_control_patterns)
+        self._worker = self._compile(config.worker_control_patterns)
+        self._code = self._compile(config.protected_control_code_patterns)
         self._read = [re.compile(p) for p in config.protected_read_patterns]
         self._db = [re.compile(p) for p in config.protected_db_patterns]
         self._env = [re.compile(p) for p in config.guarded_env_patterns]
 
     # ---------------------------------------------------------------- helpers
+    def _compile(self, patterns: Iterable[str]) -> list[re.Pattern[str]]:
+        """Expand ``{hermes_root}`` so control patterns stay inside this host's tree."""
+        root = re.escape(_norm(str(self.root)))
+        return [re.compile(str(pattern).replace(HERMES_ROOT_TOKEN, root)) for pattern in patterns]
+
     def scratch_roots(self) -> tuple[str, ...]:
         roots = list(self.config.scratch_roots)
         for extra in (
@@ -202,6 +572,37 @@ class Policy:
     def in_workspace(self, path: str) -> bool:
         workspace = self.env.get("HERMES_KANBAN_WORKSPACE", "")
         return bool(workspace) and _under(path, workspace)
+
+    def is_operator(self, profile: str) -> bool:
+        return profile in self.config.operator_profiles
+
+    def role_of(self, profile: str) -> Role | None:
+        """The single profile→role resolution; ``None`` means the profile is unmapped."""
+        name = self.config.profile_roles.get(profile)
+        if name is not None:
+            return self.config.compiled_roles.get(name)
+        if self.config.unmapped_profile_policy in {"legacy", "warn"}:
+            return Role(
+                name=IMPLICIT_WORKER_ROLE,
+                mode="rw",
+                profiles=(profile,),
+                worktree_boundary=False,
+                implicit=True,
+            )
+        return None
+
+    def _patterns(self, kind: str) -> list[re.Pattern[str]]:
+        if kind == "always":
+            return self._always
+        if kind == "worker":
+            return self._worker
+        if kind == "code":
+            return self._code
+        raise ValueError(f"unknown control pattern kind {kind!r}; expected always, worker or code")
+
+    def pattern_hit(self, path: str, kind: str = "code") -> str:
+        """Pattern match only (``always`` / ``worker`` / ``code``), ignoring scratch exemptions."""
+        return self._match(self._patterns(kind), path)
 
     def _match(self, patterns: Iterable[re.Pattern[str]], path: str) -> str:
         for pattern in patterns:
@@ -231,8 +632,21 @@ class Policy:
                 paths.append(target if os.path.isabs(target) else os.path.join(str(workdir), target))
         return [_norm(os.path.abspath(p)) for p in paths]
 
+    def _effective(self, role: Role, profile: str) -> tuple[str, bool]:
+        """Apply a profile's (tightening-only) override on top of its role."""
+        override = self.config.role_overrides.get(profile) or {}
+        mode = str(override.get("mode") or role.mode)
+        allow_push = bool(override.get("allow_push", role.allow_push))
+        return mode, allow_push
+
     # ------------------------------------------------------------- tier one
-    def always_enforced(self, tool_name: str, args: Mapping[str, Any], profile: str) -> Decision:
+    def always_enforced(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any],
+        profile: str,
+        role: Role | None = None,
+    ) -> Decision:
         command = args.get("command") if tool_name == "terminal" else None
         command = command if isinstance(command, str) else ""
 
@@ -283,74 +697,85 @@ class Policy:
                 if title.startswith(prefix):
                     return _deny("TITLE_GATED", f"task titles starting with {prefix!r} are operator-only.")
 
-        if tool_name == "terminal" and self.config.enforce_worktree_boundary and profile in {"builder", "reviewer"}:
+        if (
+            tool_name == "terminal"
+            and self.config.enforce_worktree_boundary
+            and role is not None
+            and role.worktree_boundary
+        ):
             workdir = args.get("workdir")
             if isinstance(workdir, str) and workdir and not self.in_workspace(workdir):
                 return _deny("WORKSPACE_ESCAPE", f"{profile} workdir must stay inside HERMES_KANBAN_WORKSPACE.")
 
-        if profile == "reviewer" and tool_name == "terminal":
-            runner_denial = self._runner_check(command)
+        if role is not None and role.allowed_runners and tool_name == "terminal":
+            runner_denial = self._runner_check(command, role, profile)
             if runner_denial:
                 return runner_denial
         return Decision()
 
-    def _runner_check(self, command: str) -> Decision | None:
-        allowed = self.config.reviewer_allowed_runners
+    def _runner_check(self, command: str, role: Role, profile: str) -> Decision | None:
+        allowed = role.allowed_runners
         for tokens in sh.commands(command):
             binary = os.path.basename(tokens[0])
             if binary == "git":
                 sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
                 if sub and sub not in READ_ONLY_GIT:
-                    return _deny("RUNNER_DENIED", f"reviewer may only run read-only git subcommands, not {sub!r}.")
+                    return _deny(
+                        "RUNNER_DENIED",
+                        f"{profile} role {role.name!r} may only run read-only git subcommands, not {sub!r}.",
+                    )
                 continue
             if binary in allowed:
                 subcommands = tuple(allowed[binary])
                 if binary == "hermes":
                     if tokens[1:2] != ["gate"]:
-                        return _deny("RUNNER_DENIED", "reviewer may only run `hermes gate ...`, not arbitrary CLI.")
+                        return _deny("RUNNER_DENIED", f"{profile} role {role.name!r} may only run `hermes gate ...`.")
                     sub = next((t for t in tokens[2:] if not t.startswith("-")), "")
                 else:
                     sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
                 if "*" in subcommands or sub in subcommands:
                     continue
-                return _deny("RUNNER_DENIED", f"reviewer may not run {binary} {sub!r}.")
+                return _deny("RUNNER_DENIED", f"{profile} role {role.name!r} may not run {binary} {sub!r}.")
             if binary in {"cat", "ls", "grep", "rg", "head", "tail", "wc", "find", "sed", "true", "echo"}:
                 if sh.redirect_targets(command) or sh.write_targets(command):
-                    return _deny("RUNNER_DENIED", "reviewer shell must stay read-only.")
+                    return _deny("RUNNER_DENIED", f"{profile} role {role.name!r} shell must stay read-only.")
                 continue
-            return _deny("RUNNER_DENIED", f"reviewer may not run {binary!r}.")
+            return _deny("RUNNER_DENIED", f"{profile} role {role.name!r} may not run {binary!r}.")
         return None
 
     # -------------------------------------------------------------- tier two
-    def role_rules(self, tool_name: str, args: Mapping[str, Any], profile: str) -> Decision:
-        override = dict(self.config.role_overrides.get(profile) or {})
-        default_mode = {"builder": "rw", "reviewer": "readonly", "scout": "rw", "orchestrator": "docs_only"}
-        mode = str(override.get("mode") or default_mode.get(profile, "rw"))
-        allow_push = bool(override.get("allow_push", False))
+    def role_rules(self, tool_name: str, args: Mapping[str, Any], role: Role, profile: str) -> Decision:
+        mode, allow_push = self._effective(role, profile)
 
         if tool_name in READ_TOOLS:
             return Decision()
 
-        if SERENA_MUTATORS.search(tool_name) and profile != "builder":
-            return _deny("SERENA_WRITE", f"{profile} never edits code; serena write tools are builder-only.")
+        if SERENA_MUTATORS.search(tool_name) and (mode != "rw" or role.scratch_only or role.implicit):
+            return _deny(
+                "SERENA_WRITE",
+                f"{profile} role {role.name!r} never edits code; serena write tools need a code-writing role.",
+            )
 
         if tool_name in WRITE_TOOLS:
             paths = self._write_paths(tool_name, args)
             if mode == "readonly":
-                return _deny("READONLY_PROFILE", f"{profile} does not write files.")
+                return _deny("READONLY_PROFILE", f"{profile} role {role.name!r} does not write files.")
             if mode == "docs_only":
                 for path in paths:
                     rel = os.path.relpath(path, args.get("workdir") or os.getcwd())
-                    if not any(fnmatch.fnmatch(rel, glob) for glob in self.config.orchestrator_write_globs):
-                        allowed = list(self.config.orchestrator_write_globs)
-                        return _deny("DOCS_ONLY", f"{profile} may only write {allowed}, not {rel}.")
-            if profile == "scout":
+                    globs = list(role.write_globs)
+                    if not any(fnmatch.fnmatch(rel, glob) for glob in globs):
+                        return _deny("DOCS_ONLY", f"{profile} role {role.name!r} may only write {globs}, not {rel}.")
+            if role.scratch_only:
                 for path in paths:
                     if not self.in_scratch(path):
-                        return _deny("SCRATCH_ONLY", f"scout may only write under scratch roots, not {path}.")
-            if profile in {"builder", "reviewer"} and self.config.enforce_worktree_boundary:
+                        return _deny(
+                            "SCRATCH_ONLY",
+                            f"{profile} role {role.name!r} may only write under scratch roots, not {path}.",
+                        )
+            if role.worktree_boundary and self.config.enforce_worktree_boundary:
+                workspace = self.env.get("HERMES_KANBAN_WORKSPACE", "")
                 for path in paths:
-                    workspace = self.env.get("HERMES_KANBAN_WORKSPACE", "")
                     if workspace and not _under(path, workspace):
                         return _deny("WORKSPACE_ESCAPE", f"{profile} may only write inside HERMES_KANBAN_WORKSPACE.")
             for path in paths:
@@ -363,11 +788,23 @@ class Policy:
             command = str(args.get("command") or "")
             for tokens in sh.commands(command):
                 if tokens[:2] == ["git", "push"] and not allow_push:
-                    return _deny("PUSH_BLOCKED", f"{profile} does not push; integration is an operator step.")
-            if profile == "scout":
+                    return _deny(
+                        "PUSH_BLOCKED", f"{profile} role {role.name!r} does not push; integration is an operator step."
+                    )
+            if role.scratch_only:
                 workdir = args.get("workdir")
                 if isinstance(workdir, str) and workdir and not self.in_scratch(os.path.abspath(workdir)):
-                    return _deny("SCRATCH_ONLY", "scout shell must run inside scratch roots.")
+                    return _deny("SCRATCH_ONLY", f"{profile} shell must run inside scratch roots.")
+            if mode == "readonly":
+                for tokens in sh.commands(command):
+                    if tokens[:1] != ["git"]:
+                        continue
+                    sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
+                    if sub and sub not in READ_ONLY_GIT:
+                        return _deny(
+                            "RUNNER_DENIED",
+                            f"{profile} role {role.name!r} is read-only: `git {sub}` writes to the repository.",
+                        )
             return Decision()
 
         return Decision()
@@ -382,14 +819,25 @@ class Policy:
     ) -> Decision:
         if not self.config.enabled:
             return Decision()
+        if self.config.config_errors:
+            first = self.config.config_errors[0]
+            return _deny(first.code, first.message)
         args = dict(args or {})
-        decision = self.always_enforced(tool_name, args, profile)
+        operator = self.is_operator(profile)
+        role = None if operator else self.role_of(profile)
+        decision = self.always_enforced(tool_name, args, profile, role)
         if decision.blocked:
             return decision
-        if profile in self.config.worker_profiles:
-            if env is None:
-                env = self.env
-            if _truthy(env.get("ROLE_GUARD_DISABLE")) or _truthy(env.get("FLOW_GUARD_DISABLE")):
-                return Decision()
-            return self.role_rules(tool_name, args, profile)
-        return Decision()
+        if operator:
+            return Decision()
+        if role is None:
+            return _deny(
+                "UNMAPPED_PROFILE",
+                f"profile {profile!r} is not mapped to any role; add it to roles.<role>.profiles in "
+                "<hermes_root>/role-guard.yaml.",
+            )
+        if env is None:
+            env = self.env
+        if _truthy(env.get("ROLE_GUARD_DISABLE")) or _truthy(env.get("FLOW_GUARD_DISABLE")):
+            return Decision()
+        return self.role_rules(tool_name, args, role, profile)

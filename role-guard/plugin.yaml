@@ -1,6 +1,6 @@
 name: role-guard
 label: Role Guard
-version: 0.2.0
+version: 0.3.0
 manifest_version: 2
 api_version: 1
 license: MIT
@@ -9,8 +9,9 @@ author: snailb
 description: >
   Two-phase pre_tool_call contract and role boundary guard: always-enforced
   control/env/DB/title protections that run before the kill switch and apply to
-  every profile, plus declarative per-profile write, shell, and worktree isolation.
-  Disclosure: blocks tool calls by regex against the configuration below.
+  every profile, plus a declarative role policy where each host maps its own
+  profile names to roles (rw, readonly, docs_only) and unmapped profiles fail
+  closed. Disclosure: blocks tool calls by regex against the configuration below.
 kind: standalone
 requires_hermes: ">=0.23.6"
 tags: [kanban, security, guardrails, multi-agent]
@@ -32,14 +33,34 @@ config_schema:
     type: str
     default: ""
     description: "Host-shared YAML (defaults to <hermes_root>/role-guard.yaml when present) so multi-profile setups do not drift."
+  roles:
+    type: dict
+    default: {}
+    description: >
+      Role -> {profiles: [name...], mode: rw|readonly|docs_only, write_globs: [glob],
+      scratch_only: bool, allow_push: bool, worktree_boundary: bool,
+      allowed_runners: {binary: [subcommand]}}. Preferred over the legacy keys;
+      every profile maps to exactly one role and a profile with no role is denied.
+  unmapped_profile_policy:
+    type: str
+    default: deny
+    description: "What to do with a profile that has no role: deny (default, fail closed), legacy (rw worker role, deprecated) or warn."
+  strict_config:
+    type: bool
+    default: false
+    description: "Reject unknown top-level config keys (CONFIG_INVALID) instead of ignoring them."
   worker_profiles:
     type: list
-    default: ["orchestrator", "scout", "builder", "reviewer"]
-    description: "Profiles subject to role rules and the full worker control list."
+    description: >-
+      Deprecated (use roles). Presence of this key, or of operator_profiles, compiles the built-in
+      default role mapping (orchestrator docs_only, scout scratch_only, builder rw, reviewer
+      readonly); with neither this key nor a roles block the config is CONFIG_INVALID. The manifest
+      declares no default on purpose: the host only reports settings the config actually sets.
   operator_profiles:
     type: list
-    default: ["default"]
-    description: "Operator profiles: only the always_enforced contract rules apply to them."
+    description: >-
+      Operator profiles: only the always_enforced contract rules apply to them. Omitting the key
+      means no profile gets the operator exemption; a profile listed here may not also hold a role.
   orchestrator_write_globs:
     type: list
     default: [".planning/**"]
@@ -59,20 +80,28 @@ config_schema:
   worker_control_patterns:
     type: list
     default:
-      - "(?:^|/)(?:plugins|hooks|scripts|skills|schemas|kanban)(?:/|$)"
-      - "(?:^|/)hermes-agent(?:/|$)"
-      - "(?:^|/)(?:SOUL\\.md|auth\\.json|\\.env)$"
-      - "(?:^|/)config\\.yaml$"
-      - "(?:^|/)bin(?:/|$)"
-    description: "Additional control-plane paths workers may not write (scratch and workspace paths are exempt)."
+      - "{hermes_root}(?:/profiles/[^/]+)?/(?:plugins|hooks|scripts|skills|schemas|kanban)(?:/|$)"
+      - "{hermes_root}(?:/profiles/[^/]+)?/hermes-agent(?:/|$)"
+      - "{hermes_root}(?:/profiles/[^/]+)?/(?:SOUL\\.md|auth\\.json|\\.env)$"
+      - "{hermes_root}(?:/profiles/[^/]+)?/config\\.yaml$"
+      - "{hermes_root}(?:/profiles/[^/]+)?/bin(?:/|$)"
+    description: >-
+      Additional control-plane paths a role may not write. `{hermes_root}` expands to the host root
+      (HERMES_HOME with a trailing `/profiles/<name>` removed) and every default also matches a
+      profile home (`<root>/profiles/<name>/...`), so a module's own repository checkout stays
+      writable; scratch and workspace paths are exempt.
   protected_control_code_patterns:
     type: list
     default:
-      - "(?:^|/)worktree_gate(?:/|$)"
-      - "(?:^|/)plugins/(?:role-guard|worktree-gate|flow-guard)(?:/|$)"
-      - "(?:^|/)scripts/orchestration_(?:control|guard)\\.py$"
-      - "(?:^|/)bin/(?:hermes-gate|orchestration-preflight)$"
-    description: "Guard/gate code, including installed packages."
+      - "{hermes_root}(?:/profiles/[^/]+)?/worktree_gate(?:/|$)"
+      - "{hermes_root}(?:/profiles/[^/]+)?/plugins/(?:[^/]+/)*worktree_gate(?:/|$)"
+      - "{hermes_root}(?:/profiles/[^/]+)?/plugins/(?:role-guard|worktree-gate|flow-guard)(?:/|$)"
+      - "{hermes_root}(?:/profiles/[^/]+)?/scripts/orchestration_(?:control|guard)\\.py$"
+      - "{hermes_root}(?:/profiles/[^/]+)?/bin/(?:hermes-gate|orchestration-preflight)$"
+    description: >-
+      Host-installed guard/gate code, wherever the host tree is installed: patterns are anchored to
+      `{hermes_root}` (the host root, never the profile home) plus an optional `/profiles/<name>`
+      segment, so a repository worktree with the same layout is not blocked.
   protected_read_patterns:
     type: list
     default: []
@@ -96,7 +125,7 @@ config_schema:
   enforce_worktree_boundary:
     type: bool
     default: true
-    description: "Keep builder/reviewer writes and terminal workdir inside HERMES_KANBAN_WORKSPACE."
+    description: "Keep writes and terminal workdir inside HERMES_KANBAN_WORKSPACE for roles with worktree_boundary."
   reviewer_allowed_runners:
     type: dict
     default:
@@ -105,8 +134,10 @@ config_schema:
       hermes: ["gate"]
       verify-preset: ["*"]
       review-run: ["*"]
-    description: "Runner binary -> allowed subcommands for the reviewer profile (always enforced)."
+    description: "Legacy default for the built-in reviewer role (new configs use roles.<role>.allowed_runners)."
   role_overrides:
     type: dict
     default: {}
-    description: "Per-profile overrides: {mode: rw|readonly|docs_only, allow_push: bool}."
+    description: >
+      Per-profile tightening: {mode: rw|readonly|docs_only, allow_push: bool}. An override
+      that widens the profile's role is rejected at load (OVERRIDE_WIDENS).
