@@ -35,8 +35,12 @@ except ImportError:  # pragma: no cover - plain-module import (tests)
     import shell_parser as sh
 
 TRUTHY = frozenset({"1", "true", "yes", "on"})
+FALSY = frozenset({"0", "false", "no", "off", "none", ""})
 READ_TOOLS = frozenset({"read_file", "search_files"})
 WRITE_TOOLS = frozenset({"write_file", "patch", "edit_file", "create_file", "apply_patch"})
+#: Tools that run arbitrary code: a read-only role may not use them either, or the
+#: mode is a file-tool formality (``execute_code`` writes anything it likes).
+CODE_TOOLS = frozenset({"execute_code", "browser_exec"})
 READ_ONLY_GIT = frozenset(
     {
         "status",
@@ -58,6 +62,42 @@ READ_ONLY_GIT = frozenset(
 GATE_BINARIES = frozenset(
     {"hermes-gate", "hermes", "worktree_gate", "orchestration-preflight", "orchestration_control.py"}
 )
+#: Binaries a read-only role may not run: without a redirect they still delete or
+#: create paths, so ``rm -rf src`` is a write even though nothing is redirected.
+DESTRUCTIVE_BINARIES = frozenset(
+    {"rm", "rmdir", "mkdir", "touch", "chmod", "chown", "shred", "unlink", "mkfifo", "mknod", "ln", "install"}
+)
+#: ``git`` global options that consume the next token, so the subcommand parse has
+#: to skip the value as well as the flag (``git -C dir push`` is still a push).
+GIT_OPTIONS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+_ENV_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def git_subcommand(tokens: Sequence[str]) -> str:
+    """Return the git subcommand in one argv, or ``""`` when it is not a git call.
+
+    Shell text is not a sandbox escape hatch: ``FOO=1 git push`` and
+    ``git -c foo=bar push`` are the same push as ``git push``, so the parse skips
+    env-assignment prefixes and global options before reading the subcommand.
+    """
+    argv = list(tokens)
+    while argv and _ENV_ASSIGNMENT.match(argv[0]):
+        argv.pop(0)
+    if not argv or os.path.basename(argv[0]) != "git":
+        return ""
+    index = 1
+    while index < len(argv):
+        token = argv[index]
+        if token in GIT_OPTIONS_WITH_VALUE:
+            index += 2
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token
+    return ""
+
+
 SERENA_MUTATORS = re.compile(
     r"(?:serena[._-])?(?:replace|insert|delete|rename|write|create|edit)\w*_symbol", re.IGNORECASE
 )
@@ -143,10 +183,16 @@ def _deny(code: str, reason: str) -> Decision:
 
 @dataclass(frozen=True)
 class ConfigError:
-    """A load-time configuration problem; the guard blocks while one exists."""
+    """A load-time configuration problem; the guard blocks while one exists.
+
+    ``tier`` says what the error can safely disable: 1 is the contract tier (a
+    broken control pattern cannot be skipped, or a typo would remove protection),
+    2 is the role policy, which ``enabled: false`` is allowed to turn off.
+    """
 
     code: str
     message: str
+    tier: int = 2
 
 
 @dataclass(frozen=True)
@@ -170,6 +216,37 @@ def _str_tuple(value: Any) -> tuple[str, ...]:
     if isinstance(value, str) or not isinstance(value, Sequence):
         return ()
     return tuple(str(item).strip() for item in value if str(item).strip())
+
+
+def _str_list(value: Any, field_name: str, errors: list[ConfigError]) -> tuple[str, ...]:
+    """A list setting that rejects a bare string instead of iterating its characters."""
+    if value is None:
+        return ()
+    if isinstance(value, str) or not isinstance(value, Sequence):
+        errors.append(ConfigError("CONFIG_INVALID", f"{field_name} must be a list of strings, not {value!r}."))
+        return ()
+    return _str_tuple(value)
+
+
+def _flag(value: Any, field_name: str, errors: list[ConfigError]) -> bool | None:
+    """Parse a boolean setting; a quoted YAML boolean must not silently widen a role.
+
+    ``allow_push: "false"`` used to compile to ``True`` (``bool("false")``), which
+    turned a written-down deny into a grant, so every string spelling of a boolean
+    is read here and anything else is a config error instead of a truthy default.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in TRUTHY:
+            return True
+        if text in FALSY:
+            return False
+    errors.append(ConfigError("CONFIG_INVALID", f"{field_name} must be a boolean, not {value!r}."))
+    return None
 
 
 def _runners(value: Any) -> Mapping[str, Sequence[str]]:
@@ -226,34 +303,60 @@ class Config:
     config_warnings: tuple[str, ...] = ()
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any] | None) -> Config:
-        """Build a config from a settings mapping, ignoring unknown keys."""
+    def from_mapping(
+        cls,
+        data: Mapping[str, Any] | None,
+        *,
+        unknown_keys: Iterable[str] = (),
+        load_errors: Iterable[ConfigError] = (),
+    ) -> Config:
+        """Build a config from a settings mapping; unknown keys are ignored unless ``strict_config``.
+
+        ``unknown_keys`` carries the keys the loader saw but could not map (the
+        shared YAML is read whole), which is the only way ``strict_config`` can
+        see a typo at the top level. ``load_errors`` carries failures that
+        happened before the mapping existed (an unparsable shared YAML).
+        """
         cfg = cls()
         raw = {key: value for key, value in dict(data or {}).items() if value is not None}
+        errors = list(load_errors)
         for key, value in raw.items():
             if key not in _INPUT_KEYS or not hasattr(cfg, key):
                 continue
             current = getattr(cfg, key)
-            if isinstance(current, tuple) and isinstance(value, (list, tuple)):
-                setattr(cfg, key, tuple(value))
-            elif isinstance(current, dict) and isinstance(value, Mapping):
-                setattr(cfg, key, dict(value))
+            if isinstance(current, bool):
+                parsed = _flag(value, key, errors)
+                if parsed is not None:
+                    setattr(cfg, key, parsed)
+            elif isinstance(current, tuple):
+                setattr(cfg, key, _str_list(value, key, errors))
+            elif isinstance(current, Mapping):
+                if isinstance(value, Mapping):
+                    setattr(cfg, key, dict(value))
+                else:
+                    errors.append(ConfigError("CONFIG_INVALID", f"{key} must be a mapping, not {value!r}."))
             else:
                 setattr(cfg, key, value)
-        cfg._compile(raw)
+        cfg._compile(raw, unknown_keys=tuple(unknown_keys), errors=errors)
         return cfg
 
     # ------------------------------------------------------------- compiling
-    def _compile(self, raw: Mapping[str, Any]) -> None:
+    def _compile(
+        self,
+        raw: Mapping[str, Any],
+        *,
+        unknown_keys: Iterable[str] = (),
+        errors: Iterable[ConfigError] | None = None,
+    ) -> None:
         """Turn ``roles`` (or the legacy keys) into one profile→role map plus errors."""
-        errors: list[ConfigError] = []
+        errors = list(errors or ())
         warnings: list[str] = []
 
         policy = str(self.unmapped_profile_policy or "deny").strip().lower()
         if self.strict_config:
-            unknown_keys = sorted(str(key) for key in raw if key not in _INPUT_KEYS)
-            if unknown_keys:
-                errors.append(ConfigError("CONFIG_INVALID", f"strict_config: unknown setting(s) {unknown_keys}."))
+            unknown = sorted({str(key) for key in raw if key not in _INPUT_KEYS} | {str(key) for key in unknown_keys})
+            if unknown:
+                errors.append(ConfigError("CONFIG_INVALID", f"strict_config: unknown setting(s) {unknown}."))
         if policy not in UNMAPPED_POLICIES:
             errors.append(
                 ConfigError(
@@ -264,10 +367,15 @@ class Config:
             )
             policy = "deny"
         self.unmapped_profile_policy = policy
-        if policy != "deny":
+        if policy == "legacy":
             warnings.append(
-                f"unmapped_profile_policy: {policy} lets a profile without a role write as an implicit worker role; "
+                "unmapped_profile_policy: legacy lets an unmapped profile write as the implicit worker role; "
                 "map every profile in roles.<role>.profiles to keep the guard closed."
+            )
+        elif policy == "warn":
+            warnings.append(
+                "unmapped_profile_policy: warn denies an unmapped profile and only reports it; map every profile "
+                "in roles.<role>.profiles to clear this."
             )
 
         roles_raw = raw.get("roles")
@@ -275,6 +383,11 @@ class Config:
         roles: dict[str, Role] = {}
         if isinstance(roles_raw, Mapping) and roles_raw:
             roles = self._compile_roles(roles_raw, errors)
+            if legacy_keys:
+                warnings.append(
+                    f"{legacy_keys} are ignored because a roles block is present; without a role those profiles "
+                    "are now UNMAPPED_PROFILE (denied). Delete the legacy keys once every profile has a role."
+                )
         elif roles_raw is None or (isinstance(roles_raw, Mapping) and not roles_raw):
             if legacy_keys:
                 roles = self._compile_legacy(errors, warnings)
@@ -343,7 +456,7 @@ class Config:
                         f"roles.{name} has unknown key(s) {unknown}; allowed: {sorted(ROLE_KEYS)}.",
                     )
                 )
-            profiles = _str_tuple(spec.get("profiles"))
+            profiles = _str_list(spec.get("profiles"), f"roles.{name}.profiles", errors)
             if not profiles:
                 errors.append(ConfigError("CONFIG_INVALID", f"roles.{name}.profiles must list at least one profile."))
             mode = str(spec.get("mode") or "").strip()
@@ -355,14 +468,24 @@ class Config:
                     )
                 )
                 mode = "rw"
+            scratch_only = _flag(spec.get("scratch_only", False), f"roles.{name}.scratch_only", errors)
+            allow_push = _flag(spec.get("allow_push", False), f"roles.{name}.allow_push", errors)
+            worktree_boundary = _flag(spec.get("worktree_boundary", True), f"roles.{name}.worktree_boundary", errors)
+            if allow_push and mode == "readonly":
+                errors.append(
+                    ConfigError(
+                        "CONFIG_INVALID",
+                        f"roles.{name} is read-only but sets allow_push; a role that may not write cannot push.",
+                    )
+                )
             compiled[name] = Role(
                 name=name,
                 mode=mode,
                 profiles=profiles,
-                write_globs=_str_tuple(spec.get("write_globs")),
-                scratch_only=bool(spec.get("scratch_only", False)),
-                allow_push=bool(spec.get("allow_push", False)),
-                worktree_boundary=bool(spec.get("worktree_boundary", True)),
+                write_globs=_str_list(spec.get("write_globs"), f"roles.{name}.write_globs", errors),
+                scratch_only=bool(scratch_only),
+                allow_push=bool(allow_push),
+                worktree_boundary=True if worktree_boundary is None else worktree_boundary,
                 allowed_runners=_runners(spec.get("allowed_runners")),
             )
         return compiled
@@ -466,7 +589,7 @@ class Config:
                 else:
                     entry["mode"] = mode
             if "allow_push" in spec:
-                allow_push = bool(spec["allow_push"])
+                allow_push = _flag(spec["allow_push"], f"role_overrides.{profile}.allow_push", errors)
                 if allow_push and not role.allow_push:
                     errors.append(
                         ConfigError(
@@ -542,18 +665,39 @@ class Policy:
         self.config = config
         self.root = Path(root) if root else hermes_root()
         self.env = dict(os.environ if env is None else env)
-        self._always = self._compile(config.always_control_patterns)
-        self._worker = self._compile(config.worker_control_patterns)
-        self._code = self._compile(config.protected_control_code_patterns)
-        self._read = [re.compile(p) for p in config.protected_read_patterns]
-        self._db = [re.compile(p) for p in config.protected_db_patterns]
-        self._env = [re.compile(p) for p in config.guarded_env_patterns]
+        self._always = self._compile(config.always_control_patterns, "always_control_patterns")
+        self._worker = self._compile(config.worker_control_patterns, "worker_control_patterns")
+        self._code = self._compile(config.protected_control_code_patterns, "protected_control_code_patterns")
+        self._read = self._compile(config.protected_read_patterns, "protected_read_patterns")
+        self._db = self._compile(config.protected_db_patterns, "protected_db_patterns")
+        self._env = self._compile(config.guarded_env_patterns, "guarded_env_patterns")
 
     # ---------------------------------------------------------------- helpers
-    def _compile(self, patterns: Iterable[str]) -> list[re.Pattern[str]]:
-        """Expand ``{hermes_root}`` so control patterns stay inside this host's tree."""
+    def _record_error(self, error: ConfigError) -> None:
+        self.config.config_errors = (*self.config.config_errors, error)
+
+    def _compile(self, patterns: Iterable[str], label: str) -> list[re.Pattern[str]]:
+        """Expand ``{hermes_root}`` so control patterns stay inside this host's tree.
+
+        A pattern that does not compile is recorded as a tier-1 config error instead
+        of raising: raising here means ``register()`` never installs the hook and the
+        guard silently disappears, which is the exact opposite of failing closed.
+        """
         root = re.escape(_norm(str(self.root)))
-        return [re.compile(str(pattern).replace(HERMES_ROOT_TOKEN, root)) for pattern in patterns]
+        compiled: list[re.Pattern[str]] = []
+        for pattern in patterns:
+            expanded = str(pattern).replace(HERMES_ROOT_TOKEN, root)
+            try:
+                compiled.append(re.compile(expanded))
+            except re.error as exc:
+                self._record_error(
+                    ConfigError(
+                        "CONFIG_INVALID",
+                        f"{label} entry {str(pattern)!r} is not a valid regex ({exc}); the guard blocks until it is.",
+                        tier=1,
+                    )
+                )
+        return compiled
 
     def scratch_roots(self) -> tuple[str, ...]:
         roots = list(self.config.scratch_roots)
@@ -581,7 +725,7 @@ class Policy:
         name = self.config.profile_roles.get(profile)
         if name is not None:
             return self.config.compiled_roles.get(name)
-        if self.config.unmapped_profile_policy in {"legacy", "warn"}:
+        if self.config.unmapped_profile_policy == "legacy":
             return Role(
                 name=IMPLICIT_WORKER_ROLE,
                 mode="rw",
@@ -717,13 +861,17 @@ class Policy:
         allowed = role.allowed_runners
         for tokens in sh.commands(command):
             binary = os.path.basename(tokens[0])
-            if binary == "git":
-                sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
-                if sub and sub not in READ_ONLY_GIT:
+            git_sub = git_subcommand(tokens)
+            if git_sub:
+                if git_sub == "push" and role.allow_push:
+                    continue
+                if git_sub not in READ_ONLY_GIT:
                     return _deny(
                         "RUNNER_DENIED",
-                        f"{profile} role {role.name!r} may only run read-only git subcommands, not {sub!r}.",
+                        f"{profile} role {role.name!r} may only run read-only git subcommands, not {git_sub!r}.",
                     )
+                continue
+            if binary == "git":  # `git --version`: no subcommand, nothing to write with
                 continue
             if binary in allowed:
                 subcommands = tuple(allowed[binary])
@@ -749,6 +897,12 @@ class Policy:
 
         if tool_name in READ_TOOLS:
             return Decision()
+
+        if tool_name in CODE_TOOLS and mode == "readonly":
+            return _deny(
+                "READONLY_PROFILE",
+                f"{profile} role {role.name!r} runs no arbitrary code; {tool_name} can write anything.",
+            )
 
         if SERENA_MUTATORS.search(tool_name) and (mode != "rw" or role.scratch_only or role.implicit):
             return _deny(
@@ -787,7 +941,7 @@ class Policy:
         if tool_name == "terminal":
             command = str(args.get("command") or "")
             for tokens in sh.commands(command):
-                if tokens[:2] == ["git", "push"] and not allow_push:
+                if git_subcommand(tokens) == "push" and not allow_push:
                     return _deny(
                         "PUSH_BLOCKED", f"{profile} role {role.name!r} does not push; integration is an operator step."
                     )
@@ -796,10 +950,21 @@ class Policy:
                 if isinstance(workdir, str) and workdir and not self.in_scratch(os.path.abspath(workdir)):
                     return _deny("SCRATCH_ONLY", f"{profile} shell must run inside scratch roots.")
             if mode == "readonly":
+                # Tier 2 is the only place that knows the mode, so the shell has to be
+                # checked here too: `echo x > file` writes exactly like write_file does.
+                if sh.write_targets(command) or sh.redirect_targets(command):
+                    return _deny(
+                        "READONLY_WRITE",
+                        f"{profile} role {role.name!r} is read-only: the command writes to the filesystem.",
+                    )
                 for tokens in sh.commands(command):
-                    if tokens[:1] != ["git"]:
-                        continue
-                    sub = next((t for t in tokens[1:] if not t.startswith("-")), "")
+                    binary = os.path.basename(tokens[0])
+                    if binary in DESTRUCTIVE_BINARIES:
+                        return _deny(
+                            "READONLY_WRITE",
+                            f"{profile} role {role.name!r} is read-only: `{binary}` changes the filesystem.",
+                        )
+                    sub = git_subcommand(tokens)
                     if sub and sub not in READ_ONLY_GIT:
                         return _deny(
                             "RUNNER_DENIED",
@@ -817,12 +982,20 @@ class Policy:
         profile: str,
         env: Mapping[str, str] | None = None,
     ) -> Decision:
+        args = dict(args or {})
+        # Tier 1 cannot be switched off: a broken control pattern or an unreadable
+        # shared config means the contract is unprotected, so the guard blocks.
+        tier_one_errors = [error for error in self.config.config_errors if error.tier == 1]
+        if tier_one_errors:
+            first = tier_one_errors[0]
+            return _deny(first.code, first.message)
         if not self.config.enabled:
-            return Decision()
+            # `enabled: false` turns off the role policy only (that is what the
+            # manifest promises); the contract tier still runs for every profile.
+            return self.always_enforced(tool_name, args, profile, None)
         if self.config.config_errors:
             first = self.config.config_errors[0]
             return _deny(first.code, first.message)
-        args = dict(args or {})
         operator = self.is_operator(profile)
         role = None if operator else self.role_of(profile)
         decision = self.always_enforced(tool_name, args, profile, role)

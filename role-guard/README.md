@@ -9,7 +9,8 @@
    the workspace boundary, and any role's runner allowlist.
 2. **role policy** — every profile is mapped to a role in config and the rules
    branch on the role, never on a profile name. Disabled by `ROLE_GUARD_DISABLE`
-   / `FLOW_GUARD_DISABLE`.
+   / `FLOW_GUARD_DISABLE`, or by `enabled: false` (which turns this tier off and
+   leaves tier 1 running).
 
 ## Roles come from config
 
@@ -43,12 +44,25 @@ role_overrides:
 | key | values |
 | --- | --- |
 | `profiles` | profile names the host uses for this role (exactly one role each) |
-| `mode` | `rw` (writes anywhere its boundary allows), `docs_only` (only `write_globs`), `readonly` (no writes, read-only git/shell) |
+| `mode` | `rw` (writes anywhere its boundary allows), `docs_only` (file tools only inside `write_globs`), `readonly` (no file writes, no shell write/redirection, no `execute_code`/`browser_exec`, read-only git) |
 | `write_globs` | relative globs, required for `docs_only` |
 | `scratch_only` | writes and shell `workdir` must stay under the scratch roots |
-| `allow_push` | default `false`; `git push` needs an explicit opt-in |
+| `allow_push` | default `false`; `git push` needs an explicit opt-in. The subcommand is parsed past env prefixes and global options, so `FOO=1 git push`, `git -c k=v push` and `git -C dir push` are the same push. Not allowed together with `mode: readonly` |
 | `worktree_boundary` | default `true`; writes and `workdir` stay inside `HERMES_KANBAN_WORKSPACE` |
-| `allowed_runners` | `binary -> [subcommand...]`; when set, only those binaries run in a shell |
+| `allowed_runners` | `binary -> [subcommand...]`; when set, only those binaries run in a shell (an explicit `allow_push: true` still wins for `git push`) |
+
+Booleans are parsed, not coerced: `allow_push: "false"` (a quoted YAML string) is
+a deny, and anything that is not a boolean spelling is `CONFIG_INVALID`. List
+keys reject a bare string instead of iterating its characters.
+
+`readonly` covers what the guard can see: file-tool writes, shell redirection and
+`cp`/`mv`/`tee`/`dd`/`sed -i` destinations, deleting/creating binaries (`rm`,
+`mkdir`, `touch`, `chmod`, …) and code tools. A shell command that writes from
+*inside* a program (`python3 -c "open(...).write(...)"`) is not detected — that is
+the "not a sandbox" limit below. `docs_only` checks file tools and shell write
+targets that are not relative to the workspace; `echo x > src/app.py` from a
+relative `workdir` is caught only through the workspace boundary, so keep
+`worktree_boundary: true` for docs roles.
 
 A profile that is neither in `operator_profiles` nor mapped to a role is denied
 with `UNMAPPED_PROFILE` (fail closed, unaffected by the kill switch). A config
@@ -58,6 +72,37 @@ keys is a `CONFIG_INVALID` block on every tool call rather than an open gate.
 `role_overrides` may only tighten: a `mode` wider than the role's, or
 `allow_push: true` when the role does not allow pushing, is rejected at load
 (`OVERRIDE_WIDENS`, blocks until the config is fixed).
+
+`unmapped_profile_policy` defaults to `deny`. `warn` also denies — it only adds a
+load-time warning — and `legacy` is the deprecated `rw` implicit-worker fallback.
+
+Setting both a `roles` block and the legacy keys drops the legacy mapping with a
+warning: profiles that were only listed there become `UNMAPPED_PROFILE` (denied).
+
+## Fail-closed loading
+
+The guard must never disappear because its own config is broken:
+
+| condition | result |
+| --- | --- |
+| `role-guard.yaml` is not valid YAML, or `PyYAML` is missing | `CONFIG_INVALID` on every call (tier 1) |
+| a pattern entry does not compile (`worker_control_patterns: ["("]`) | `CONFIG_INVALID` (tier 1), the guard keeps running |
+| `shared_config_path` points at a missing file | `CONFIG_INVALID` (tier 1) instead of a silent fallback |
+| no `roles` and no legacy keys | `CONFIG_INVALID` on every call (tier 2) |
+| `strict_config: true` with an unknown key in the shared YAML | `CONFIG_INVALID` (tier 2) |
+| `register()` itself raises | a blocking policy is installed anyway |
+
+Tier 1 errors block regardless of `enabled` and the kill switch; tier 2 errors
+block while the role policy is on. A host with no role config at all is locked
+out on purpose, so install the config in the same step:
+
+```bash
+cp role-guard/role-guard.example.yaml ~/.hermes/role-guard.yaml   # then edit the profile names
+```
+
+`enabled: false` is the escape hatch for a misconfigured role tier: the contract
+(always_enforced) rules keep running, everything else is off, so the session can
+still read files and fix the YAML.
 
 `worker_profiles` / `operator_profiles` still work, but only when the host config
 actually sets them: they compile into the built-in default mapping
@@ -82,8 +127,12 @@ or `bin/*`.
 
 Gate code still means *host-installed* gate code: `~/…/plugins/worktree_gate/…`
 is protected, `my-repo/worktree-gate/worktree_gate/cli.py` is not, so a module
-can be developed in its own worktree while the guard is installed. Contract
-files (`orchestration.json`, evidence dirs, `role-guard.yaml`,
+can be developed in its own worktree while the guard is installed. That anchoring
+requires the host layout: install plugins directly under `<root>/plugins/<name>`
+or `<root>/profiles/<profile>/plugins/<name>`; a deeper nesting
+(`<root>/vendor/plugins/<name>/…`) is not matched by the default patterns — add
+your own `protected_control_code_patterns` entry if you install that way.
+Contract files (`orchestration.json`, evidence dirs, `role-guard.yaml`,
 `worktree-gate.yaml`) stay protected by name anywhere, except under scratch
 roots and the current workspace.
 
