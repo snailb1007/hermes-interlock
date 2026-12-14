@@ -4,7 +4,7 @@
 # Python package owner.
 
 [tool.pytest.ini_options]
-testpaths = ["role-guard/tests", "worktree-gate/tests", "batch-integrate/tests", "kanban-ops/tests"]
+testpaths = ["tests", "role-guard/tests", "worktree-gate/tests", "batch-integrate/tests", "kanban-ops/tests"]
 addopts = "-q"
 filterwarnings = ["error::DeprecationWarning"]
 

@@ -4,7 +4,7 @@ version: 0.2.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb/hermes-interlock/tree/main/worktree-gate
+homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/worktree-gate
 author: snailb
 description: >
   Deterministic worktree preparation, flock-serialized preset verification,
@@ -23,6 +23,8 @@ optional_env:
   - HERMES_GATE_EVIDENCE_KEY_FILE
   - HERMES_GATE_STATE_DIR
   - HERMES_KANBAN_BOARD
+python_dependencies:
+  - "PyYAML>=6.0,<7"
 
 config_schema:
   lock_timeout_seconds:

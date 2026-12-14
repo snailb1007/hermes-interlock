@@ -4,7 +4,7 @@ version: 0.2.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb/hermes-interlock/tree/main/role-guard
+homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/role-guard
 author: snailb
 description: >
   Two-phase pre_tool_call contract and role boundary guard: always-enforced
@@ -17,6 +17,8 @@ tags: [kanban, security, guardrails, multi-agent]
 provides_tools: []
 provides_hooks:
   - pre_tool_call
+python_dependencies:
+  - "PyYAML>=6.0,<7"
 optional_env:
   - HERMES_PROFILE
   - HERMES_KANBAN_WORKSPACE
