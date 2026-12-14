@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any
 
 try:  # package import when loaded by the plugin loader
-    from .policy import Config, Decision, Policy, hermes_root
+    from .policy import Config, ConfigError, Decision, Policy, hermes_root
 except ImportError:  # pragma: no cover - plain-module import (tests)
-    from policy import Config, Decision, Policy, hermes_root
+    from policy import Config, ConfigError, Decision, Policy, hermes_root
 
 PLUGIN_ID = "role-guard"
 _SETTING_KEYS = (
@@ -63,18 +63,64 @@ def _shared_path(ctx: Any, settings: Mapping[str, Any]) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def load_shared(path: Path | None) -> dict[str, Any]:
+def load_shared(path: Path | None) -> tuple[dict[str, Any], ConfigError | None]:
+    """Read the host-shared YAML; a file that cannot be parsed is a tier-1 error.
+
+    ``yaml.YAMLError`` is not a ``ValueError``, so an unparsable file used to raise
+    straight out of ``register()`` and the host dropped the plugin without a hook —
+    the guard disappeared instead of blocking. The failure is returned as a config
+    error so ``evaluate`` denies every call.
+    """
     if path is None:
-        return {}
+        return {}, None
     try:
         import yaml  # optional at import time
-    except ImportError:  # pragma: no cover
-        return {}
+    except ImportError:  # pragma: no cover - PyYAML is a declared dependency
+        return {}, ConfigError(
+            "CONFIG_INVALID", "PyYAML is not installed, so the shared role config cannot be read.", tier=1
+        )
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    except OSError as exc:
+        return {}, ConfigError("CONFIG_INVALID", f"{path} cannot be read: {exc}", tier=1)
+    except yaml.YAMLError as exc:
+        return {}, ConfigError("CONFIG_INVALID", f"{path} is not valid YAML: {exc}", tier=1)
+    if data is None:
+        return {}, None
+    if not isinstance(data, dict):
+        return {}, ConfigError("CONFIG_INVALID", f"{path} must be a mapping of settings.", tier=1)
+    return data, None
+
+
+def _read_settings(ctx: Any) -> tuple[dict[str, Any], tuple[ConfigError, ...], tuple[str, ...]]:
+    """Settings, load errors and the unknown keys the shared YAML carried."""
+    settings: dict[str, Any] = {}
+    errors: list[ConfigError] = []
+    for key in _SETTING_KEYS:
+        try:
+            value = ctx.get_config(key, _UNSET)
+        except Exception:  # pragma: no cover - rejected config path
+            continue
+        if value is not None and value is not _UNSET:
+            settings[key] = value
+    path = _shared_path(ctx, settings)
+    shared, error = load_shared(path)
+    if error is not None:
+        errors.append(error)
+    elif path is None and str(settings.get("shared_config_path") or "").strip():
+        errors.append(
+            ConfigError(
+                "CONFIG_INVALID",
+                f"shared_config_path {settings.get('shared_config_path')!r} does not exist; "
+                "the shared role config is authoritative, so this is not ignored silently.",
+                tier=1,
+            )
+        )
+    for key in _SETTING_KEYS:
+        if key in shared:
+            settings[key] = shared[key]
+    unknown = tuple(sorted(str(key) for key in shared if key not in _SETTING_KEYS))
+    return settings, tuple(errors), unknown
 
 
 def read_settings(ctx: Any) -> dict[str, Any]:
@@ -85,24 +131,16 @@ def read_settings(ctx: Any) -> dict[str, Any]:
     a sentinel default keeps ``Config()`` defaults from masquerading as host
     configuration (that is what makes a config-less host ``CONFIG_INVALID``).
     """
-    settings: dict[str, Any] = {}
-    for key in _SETTING_KEYS:
-        try:
-            value = ctx.get_config(key, _UNSET)
-        except Exception:  # pragma: no cover - rejected config path
-            continue
-        if value is not None and value is not _UNSET:
-            settings[key] = value
-    shared = load_shared(_shared_path(ctx, settings))
-    for key in _SETTING_KEYS:
-        if key in shared:
-            settings[key] = shared[key]
+    settings, _errors, _unknown = _read_settings(ctx)
     return settings
 
 
 def build_policy(ctx: Any = None, env: Mapping[str, str] | None = None) -> Policy:
-    settings = read_settings(ctx) if ctx is not None else {}
-    return Policy(Config.from_mapping(settings), root=hermes_root(), env=env)
+    if ctx is None:
+        return Policy(Config.from_mapping({}), root=hermes_root(), env=env)
+    settings, errors, unknown = _read_settings(ctx)
+    config = Config.from_mapping(settings, unknown_keys=unknown, load_errors=errors)
+    return Policy(config, root=hermes_root(), env=env)
 
 
 def _announce(policy: Policy) -> None:
@@ -137,7 +175,20 @@ def _on_pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> dict[s
 
 def register(ctx: Any) -> None:
     global _policy
-    _policy = build_policy(ctx)
+    try:
+        _policy = build_policy(ctx)
+    except Exception as exc:  # a load failure must not remove the hook (fail open)
+        fallback = Policy(Config(), root=hermes_root())
+        fallback.config.config_errors = (
+            *fallback.config.config_errors,
+            ConfigError(
+                "CONFIG_INVALID",
+                f"role-guard could not load its settings ({type(exc).__name__}: {exc}); the guard blocks until "
+                "the configuration is fixed.",
+                tier=1,
+            ),
+        )
+        _policy = fallback
     _announce(_policy)
     hook = getattr(ctx, "register_hook", None)
     if hook is None:  # pragma: no cover - host without hooks

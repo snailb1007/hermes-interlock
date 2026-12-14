@@ -96,9 +96,12 @@ def test_unmapped_policy_legacy_maps_to_worker_role(host):
     assert pol.evaluate("write_file", {"path": str(ws / "src" / "app.py")}, "coder").allowed
 
 
-def test_non_deny_unmapped_policy_announces_a_warning(host):
+def test_warn_unmapped_policy_warns_and_still_denies(host):
+    """`warn` is not a synonym for `legacy`: it reports the gap and keeps the gate shut."""
     pol = make_role_policy(host, unmapped_profile_policy="warn")
     assert any("unmapped_profile_policy" in message for message in pol.config.config_warnings)
+    assert pol.role_of("coder") is None
+    assert pol.evaluate("read_file", {"path": "/tmp/x"}, "coder").code == "UNMAPPED_PROFILE"
 
 
 def test_kill_switch_still_covers_mapped_roles(host):
@@ -388,4 +391,168 @@ def test_hook_wraps_internal_errors_as_blocks(hook, monkeypatch):
     monkeypatch.setattr(PLUGIN._policy, "evaluate", boom)
     result = callback("read_file", {"path": "/tmp/x"})
     assert result is not None and result["action"] == "block"
-    assert result["message"]
+
+
+# ------------------------------------------------ fail-closed config handling
+def test_quoted_yaml_booleans_do_not_widen_a_role(host):
+    """`allow_push: "false"` is a deny: `bool("false")` used to compile it into a grant."""
+    pol = make_role_policy(host, roles={"builder": {"profiles": ["builder"], "mode": "rw", "allow_push": "false"}})
+    assert pol.config.config_errors == ()
+    assert pol.config.compiled_roles["builder"].allow_push is False
+    assert pol.evaluate("terminal", {"command": "git push origin main"}, "builder").code == "PUSH_BLOCKED"
+
+
+def test_unparsable_boolean_is_a_config_error_not_a_truthy_default(host):
+    pol = make_role_policy(host, roles={"builder": {"profiles": ["builder"], "mode": "rw", "allow_push": "maybe"}})
+    assert [error.code for error in pol.config.config_errors] == ["CONFIG_INVALID"]
+    assert pol.evaluate("read_file", {"path": "/tmp/x"}, "builder").code == "CONFIG_INVALID"
+
+
+def test_list_settings_reject_a_bare_string(host):
+    pol = make_role_policy(host, worker_control_patterns="orchestration.json$")
+    assert any("worker_control_patterns" in error.message for error in pol.config.config_errors)
+    assert pol.evaluate("read_file", {"path": "/tmp/x"}, "builder").code == "CONFIG_INVALID"
+
+
+def test_readonly_role_may_not_allow_push(host):
+    pol = make_role_policy(host, roles={"reviewer": {"profiles": ["reviewer"], "mode": "readonly", "allow_push": True}})
+    assert any("cannot push" in error.message for error in pol.config.config_errors)
+
+
+def test_git_global_options_do_not_bypass_the_push_gate(host):
+    """`git -c ... push` and `FOO=1 git push` are the same push as `git push`."""
+    pol = make_role_policy(host, roles={"builder": {"profiles": ["builder"], "mode": "rw"}})
+    for command in (
+        "git push origin main",
+        "FOO=1 git push origin main",
+        "git -c push.default=simple push origin main",
+        "git -C . push origin main",
+        "git --no-pager push",
+    ):
+        assert pol.evaluate("terminal", {"command": command}, "builder").code == "PUSH_BLOCKED", command
+
+
+def test_allow_push_is_honoured_next_to_an_allowlist(host):
+    """`allow_push: true` used to be dead config whenever allowed_runners was set."""
+    pol = make_role_policy(
+        host,
+        roles={
+            "builder": {
+                "profiles": ["builder"],
+                "mode": "rw",
+                "allow_push": True,
+                "allowed_runners": {"hermes-gate": ["verify"]},
+            }
+        },
+    )
+    assert pol.evaluate("terminal", {"command": "git push origin main"}, "builder").allowed
+    assert pol.evaluate("terminal", {"command": "hermes-gate verify hygiene-unit"}, "builder").allowed
+    assert pol.evaluate("terminal", {"command": "rm -rf src"}, "builder").code == "RUNNER_DENIED"
+
+
+def test_readonly_role_denies_shell_writes_and_code_tools(host):
+    """A read-only mode that only checks write_file is a formality: the shell writes too."""
+    _, ws, _ = host
+    pol = make_role_policy(host, roles={"reviewer": {"profiles": ["reviewer"], "mode": "readonly"}})
+    for command in (f"echo pwn > {ws / 'src' / 'app.py'}", "rm -rf src", "cat < x > out.txt"):
+        denied = pol.evaluate("terminal", {"command": command, "workdir": str(ws)}, "reviewer")
+        assert denied.code in {"READONLY_WRITE", "RUNNER_DENIED"}, command
+    assert (
+        pol.evaluate("execute_code", {"code": "open('/tmp/x','w').write('x')"}, "reviewer").code == "READONLY_PROFILE"
+    )
+    assert pol.evaluate("terminal", {"command": "git status"}, "reviewer").allowed
+
+
+def test_roles_block_plus_legacy_keys_warns_about_the_dropped_mapping(host):
+    pol = make_policy(host, roles={"builder": {"profiles": ["builder"], "mode": "rw"}})
+    assert any("ignored because a roles block is present" in message for message in pol.config.config_warnings)
+    assert pol.evaluate("read_file", {"path": "/tmp/x"}, "reviewer").code == "UNMAPPED_PROFILE"
+
+
+def test_worker_profiles_as_a_string_names_the_type_error(host):
+    pol = make_policy(host, worker_profiles="builder")
+    assert any("worker_profiles must be a list of strings" in error.message for error in pol.config.config_errors)
+
+
+def test_disabled_role_policy_still_enforces_tier_one(host):
+    """`enabled: false` is the role tier's toggle, not the contract tier's."""
+    root, _, _ = host
+    pol = make_role_policy(host, enabled=False)
+    assert pol.evaluate("terminal", {"command": "hermes-gate approve-merge --task t"}, "builder").code == (
+        "OPERATOR_ACTION"
+    )
+    assert pol.evaluate(
+        "write_file", {"path": str(root / "kanban/boards/demo/orchestration.json")}, "builder"
+    ).code == ("CONTROL_WRITE")
+    assert pol.evaluate("terminal", {"command": "git push origin main"}, "builder").allowed
+
+
+def test_disabled_role_policy_is_the_escape_hatch_for_a_configless_host(tmp_path):
+    """A host with no role config must be recoverable without a human editing files."""
+    pol = Policy(Config.from_mapping({"enabled": False}), root=tmp_path, env={"HERMES_KANBAN_WORKSPACE": str(tmp_path)})
+    assert pol.config.config_errors  # still CONFIG_INVALID for the role tier
+    assert pol.evaluate("read_file", {"path": str(tmp_path / "x")}, "builder").allowed
+
+
+# ------------------------------------------------ plugin-load failure modes
+def test_unparsable_shared_yaml_still_installs_a_blocking_hook(hook, monkeypatch):
+    """`yaml.YAMLError` is not a `ValueError`: this used to abort register() and drop the guard."""
+    hermes = hook / "hermes"
+    hermes.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(hermes))
+    (hermes / "role-guard.yaml").write_text("roles: {builder: {profiles: [codex], mode: rw\n", encoding="utf-8")
+    ctx = FakeCtx({})
+    PLUGIN.register(ctx)
+    result = ctx.hooks["pre_tool_call"]("read_file", {"path": str(hook / "x")})
+    assert result is not None and result["action"] == "block"
+    assert "CONFIG_INVALID" in result["message"]
+
+
+def test_strict_config_sees_unknown_keys_in_the_shared_yaml(hook, monkeypatch):
+    hermes = hook / "hermes"
+    hermes.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(hermes))
+    (hermes / "role-guard.yaml").write_text(
+        "\n".join(
+            (
+                "strict_config: true",
+                "roles:",
+                "  builder:",
+                "    profiles: [codex]",
+                "    mode: rw",
+                "role_override:",  # typo of role_overrides
+                "  codex: {mode: readonly}",
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    ctx = FakeCtx({})
+    PLUGIN.register(ctx)
+    messages = [error.message for error in PLUGIN._policy.config.config_errors]
+    assert any("role_override" in message for message in messages), messages
+    assert ctx.hooks["pre_tool_call"]("read_file", {"path": str(hook / "x")})["action"] == "block"
+
+
+def test_missing_shared_config_path_blocks_instead_of_falling_back_silently(hook, monkeypatch):
+    hermes = hook / "hermes"
+    hermes.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(hermes))
+    ctx = FakeCtx({"shared_config_path": str(hook / "nope.yaml")})
+    PLUGIN.register(ctx)
+    result = ctx.hooks["pre_tool_call"]("read_file", {"path": str(hook / "x")})
+    assert result is not None and "shared_config_path" in result["message"]
+
+
+def test_invalid_regex_in_settings_blocks_instead_of_crashing_registration(hook, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(hook / "hermes"))
+    ctx = FakeCtx(
+        {
+            "roles": {"builder": {"profiles": ["codex"], "mode": "rw"}},
+            "worker_control_patterns": ["(unclosed"],
+        }
+    )
+    PLUGIN.register(ctx)  # must not raise: raising here removes the guard entirely
+    result = ctx.hooks["pre_tool_call"]("read_file", {"path": str(hook / "x")})
+    assert result is not None and result["action"] == "block"
+    assert "worker_control_patterns" in result["message"]

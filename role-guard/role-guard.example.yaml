@@ -1,0 +1,40 @@
+# Starter config for role-guard. Copy to <hermes_root>/role-guard.yaml (or paste
+# the keys into plugins.role-guard in config.yaml) and replace the profile names
+# with the ones this host actually runs:
+#
+#   hermes profile list
+#
+# A profile that appears nowhere here is denied (UNMAPPED_PROFILE), so this file
+# has to be installed in the same step as the plugin.
+
+roles:
+  orchestrator:
+    profiles: ["orchestrator"]
+    mode: docs_only
+    write_globs: [".planning/**"]
+    worktree_boundary: false
+  scout:
+    profiles: ["scout"]
+    mode: rw
+    scratch_only: true
+    worktree_boundary: false
+  builder:
+    profiles: ["builder"]
+    mode: rw
+  reviewer:
+    profiles: ["reviewer"]
+    mode: readonly
+    allowed_runners:
+      hermes-gate: ["verify", "collect", "review-run"]
+      worktree_gate: ["verify", "collect", "review-run"]
+      hermes: ["gate"]
+
+# Only the always_enforced contract rules apply to these profiles.
+operator_profiles: ["default"]
+
+# Tighten a single profile without cloning a role. Widening is rejected at load.
+role_overrides: {}
+#  builder: {mode: readonly}
+
+strict_config: false
+unmapped_profile_policy: deny

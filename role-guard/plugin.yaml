@@ -28,7 +28,7 @@ config_schema:
   enabled:
     type: bool
     default: true
-    description: "Master toggle. always_enforced rules still apply and ignore ROLE_GUARD_DISABLE."
+    description: "Master toggle for the role tier only. always_enforced rules always run and ignore this flag and ROLE_GUARD_DISABLE; a tier-1 config error (unparsable YAML, invalid regex) blocks either way."
   shared_config_path:
     type: str
     default: ""
@@ -41,14 +41,16 @@ config_schema:
       scratch_only: bool, allow_push: bool, worktree_boundary: bool,
       allowed_runners: {binary: [subcommand]}}. Preferred over the legacy keys;
       every profile maps to exactly one role and a profile with no role is denied.
+      Booleans accept true/false (also as quoted YAML), anything else is
+      CONFIG_INVALID; allow_push is not allowed with mode readonly.
   unmapped_profile_policy:
     type: str
     default: deny
-    description: "What to do with a profile that has no role: deny (default, fail closed), legacy (rw worker role, deprecated) or warn."
+    description: "A profile with no role: deny (default, fail closed), warn (also denies, adds a load-time warning) or legacy (rw worker role, deprecated)."
   strict_config:
     type: bool
     default: false
-    description: "Reject unknown top-level config keys (CONFIG_INVALID) instead of ignoring them."
+    description: "Reject unknown keys (CONFIG_INVALID) instead of ignoring them; unknown keys are read from the shared YAML, which is loaded whole."
   worker_profiles:
     type: list
     description: >-
