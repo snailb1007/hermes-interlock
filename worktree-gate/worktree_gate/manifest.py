@@ -57,10 +57,10 @@ from typing import Any
 
 from .errors import ContractError
 
-PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-BOARD_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
-RELATIVE_PATH = re.compile(r"^(?!/)(?!(.*/)?\.\.(/|$)).+$")
+PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*\Z")
+BOARD_SLUG = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+RELATIVE_PATH = re.compile(r"^(?!/)(?!(.*/)?\.\.(/|$)).+\Z")
 SUPPORTED_VERSIONS = (1, 2)
 
 # Host-only keys: an overlay that can set these could escalate privileges
@@ -172,7 +172,11 @@ def _strings(value: Any, *, sequence: bool = False) -> bool:
     if isinstance(value, str):
         return not sequence
     if sequence:
-        return isinstance(value, Sequence) and all(isinstance(item, str) for item in value)
+        return (
+            isinstance(value, Sequence)
+            and not isinstance(value, (bytes, bytearray))
+            and all(isinstance(item, str) for item in value)
+        )
     return False
 
 
@@ -205,26 +209,32 @@ def _validate_preset(name: str, body: Any, *, overlay: bool) -> None:
         _unknown_keys(body, HOST_PRESET_KEYS, f"preset {name!r}")
     command = body.get("command")
     _require(isinstance(command, str) and command.strip() != "", "MANIFEST_INVALID", f"preset {name!r} command")
-    workdir = body.get("workdir")
-    if workdir not in (None, ""):
+    if "workdir" in body:
+        workdir = body["workdir"]
+        _require(isinstance(workdir, str), "MANIFEST_INVALID", f"preset {name!r} workdir")
+        if workdir != "":
+            _require(
+                bool(RELATIVE_PATH.match(workdir)),
+                "MANIFEST_INVALID",
+                f"preset {name!r} workdir must be relative without '..'",
+            )
+    if "timeout_seconds" in body:
+        timeout = body["timeout_seconds"]
         _require(
-            isinstance(workdir, str) and bool(RELATIVE_PATH.match(workdir)),
+            _is_int(timeout) and (timeout == 0 or 10 <= timeout <= 7200),
             "MANIFEST_INVALID",
-            f"preset {name!r} workdir must be relative without '..'",
+            f"preset {name!r} timeout_seconds",
         )
-    timeout = body.get("timeout_seconds")
-    if timeout not in (None, 0):
-        _require(_is_int(timeout) and 10 <= timeout <= 7200, "MANIFEST_INVALID", f"preset {name!r} timeout_seconds")
-    if body.get("lock_free") is not None:
+    if "lock_free" in body:
         _require(isinstance(body["lock_free"], bool), "MANIFEST_INVALID", f"preset {name!r} lock_free")
-    if body.get("cleanup_hooks") is not None:
+    if "cleanup_hooks" in body:
         _require(
             _strings(body["cleanup_hooks"], sequence=True),
             "MANIFEST_INVALID",
             f"preset {name!r} cleanup_hooks",
         )
-    env = body.get("env_by_profile")
-    if env is not None:
+    if "env_by_profile" in body:
+        env = body["env_by_profile"]
         _require(isinstance(env, Mapping), "MANIFEST_INVALID", f"preset {name!r} env_by_profile")
         for profile, names in env.items():
             _require(
@@ -232,15 +242,15 @@ def _validate_preset(name: str, body: Any, *, overlay: bool) -> None:
                 "MANIFEST_INVALID",
                 f"preset {name!r} env_by_profile[{profile!r}]",
             )
-    skip = body.get("skip_names")
-    if skip is not None:
+    if "skip_names" in body:
+        skip = body["skip_names"]
         _require(_strings(skip, sequence=True), "MANIFEST_INVALID", f"preset {name!r} skip_names")
         bad = [item for item in skip if not PRESET_NAME.match(item)]
         _require(not bad, "MANIFEST_INVALID", f"preset {name!r} skip_names {bad}")
-    if body.get("fail_fast") is not None:
+    if "fail_fast" in body:
         _require(isinstance(body["fail_fast"], bool), "MANIFEST_INVALID", f"preset {name!r} fail_fast")
-    attempts = body.get("max_attempts")
-    if attempts is not None:
+    if "max_attempts" in body:
+        attempts = body["max_attempts"]
         _require(_is_int(attempts) and 1 <= attempts <= 10, "MANIFEST_INVALID", f"preset {name!r} max_attempts")
 
 
@@ -334,7 +344,9 @@ def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | No
     _require(_is_int(version) and version in SUPPORTED_VERSIONS, "MANIFEST_UNSUPPORTED_VERSION", str(version))
     board = raw["board_slug"]
     _require(isinstance(board, str) and bool(BOARD_SLUG.match(board)), "MANIFEST_INVALID", "board_slug")
-    repo_root = Path(str(raw["repo_root"]))
+    raw_root = raw["repo_root"]
+    _require(isinstance(raw_root, str) and raw_root != "", "MANIFEST_INVALID", "repo_root must be absolute")
+    repo_root = Path(raw_root)
     _require(repo_root.is_absolute(), "MANIFEST_INVALID", "repo_root must be absolute")
     _require(isinstance(raw["base_ref"], str) and raw["base_ref"].startswith("refs/"), "MANIFEST_INVALID", "base_ref")
     host_presets = raw["presets"]
@@ -350,10 +362,10 @@ def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | No
         spec = overlay if isinstance(overlay, Overlay) else Overlay(data=overlay)
         _require(isinstance(spec.data, Mapping), "MANIFEST_INVALID", f"overlay {spec.source}: not an object")
         _unknown_keys(spec.data, OVERLAY_KEYS, f"overlay {spec.source}")
-        if "presets" in spec.data:
-            _require(isinstance(spec.data["presets"], Mapping), "MANIFEST_INVALID", f"overlay {spec.source} presets")
-            _require(len(spec.data["presets"]) >= 1, "MANIFEST_INVALID", f"overlay {spec.source} presets is empty")
-        for name, body in (spec.data.get("presets") or {}).items():
+        _require("presets" in spec.data, "MANIFEST_INVALID", f"overlay {spec.source}: missing presets")
+        _require(isinstance(spec.data["presets"], Mapping), "MANIFEST_INVALID", f"overlay {spec.source} presets")
+        _require(len(spec.data["presets"]) >= 1, "MANIFEST_INVALID", f"overlay {spec.source} presets is empty")
+        for name, body in spec.data["presets"].items():
             _validate_preset(name, body, overlay=True)
             _require(
                 name not in presets,
@@ -381,9 +393,9 @@ def load_manifest(path: Path | str, *, overlay: Mapping[str, Any] | Overlay | No
         "MANIFEST_INVALID",
         "branch_prefix",
     )
-    project_id = raw.get("project_id") or ""
+    project_id = raw["project_id"] if "project_id" in raw else ""
     _require(isinstance(project_id, str), "MANIFEST_INVALID", "project_id")
-    integrate = raw.get("integrate") or {}
+    integrate = raw["integrate"] if "integrate" in raw else {}
     _require(isinstance(integrate, Mapping), "MANIFEST_INVALID", "integrate")
 
     return Manifest(
