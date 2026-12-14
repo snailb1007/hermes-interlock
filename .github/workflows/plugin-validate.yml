@@ -1,12 +1,28 @@
 name: plugin-validate
 
-# Catalog admission gate. Installs hermes-agent at the pinned tag so the
-# validator matches the API generation the manifests declare.
+# Catalog admission gate: run the validator from the exact hermes-agent tag the
+# manifests declare (`requires_hermes: ">=0.23.6"`), so the API generation that
+# loads the plugin is the API generation the plugin was written against.
+#
+# hermes-agent refuses to build a wheel or sdist ("Building wheels or sdists for
+# hermes-agent is not supported"), so `pip install
+# git+https://github.com/NousResearch/hermes-agent@v0.23.6` cannot work - that is
+# why this job was red from its first run. An editable install is the documented
+# dev path, but its resolver fails against this repo's exact pins
+# (`ResolutionImpossible` on pillow). The path that does work is hermes-agent's
+# own lockfile: clone the tag, `uv sync --frozen`, then run `hermes` out of that
+# environment.
+#
+# Untrusted input: none. matrix.subdir is a literal list in this file, and the
+# only interpolations into `run:` are runner-provided paths.
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   workflow_dispatch:
+
+env:
+  HERMES_AGENT_TAG: v0.23.6
 
 jobs:
   validate:
@@ -17,10 +33,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m pip install --upgrade pip
-      - run: python -m pip install "git+https://github.com/NousResearch/hermes-agent@v0.23.6"
-      - run: hermes plugins validate ./${{ matrix.subdir }}
-      - run: hermes plugins doctor ./${{ matrix.subdir }}
+
+      - name: Clone hermes-agent at the tagged release
+        run: git clone --depth 1 --branch "$HERMES_AGENT_TAG" https://github.com/NousResearch/hermes-agent "$RUNNER_TEMP/hermes-agent"
+
+      - name: Sync its locked environment
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: uv sync --frozen --no-dev
+
+      - name: Validate ${{ matrix.subdir }}
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: >
+          uv run --no-dev hermes plugins validate --install-deps
+          "$GITHUB_WORKSPACE/${{ matrix.subdir }}"
+
+      - name: Doctor ${{ matrix.subdir }}
+        working-directory: ${{ runner.temp }}/hermes-agent
+        run: uv run --no-dev hermes plugins doctor "$GITHUB_WORKSPACE/${{ matrix.subdir }}"
