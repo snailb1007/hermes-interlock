@@ -4,7 +4,7 @@ version: 0.2.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb/hermes-interlock/tree/main/kanban-ops
+homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/kanban-ops
 author: snailb
 description: >
   Read-only board statistics, a stalled-card observer, role profile scaffolding,

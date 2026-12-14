@@ -8,7 +8,7 @@ version = "0.2.0"
 description = "Worktree isolation, flock-serialized verification and signed review receipts for Hermes"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-dependencies = []
+dependencies = ["PyYAML>=6.0,<7"]
 
 [project.scripts]
 hermes-gate = "worktree_gate.cli:main"

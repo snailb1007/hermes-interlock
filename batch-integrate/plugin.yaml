@@ -4,7 +4,7 @@ version: 0.2.0
 manifest_version: 2
 api_version: 1
 license: MIT
-homepage: https://github.com/snailb/hermes-interlock/tree/main/batch-integrate
+homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/batch-integrate
 author: snailb
 description: >
   Merge card branches in an ephemeral integration worktree, run verification,
@@ -19,6 +19,8 @@ requires_plugins:
     version_range: ">=0.2.0,<1.0"
 provides_tools: []
 provides_hooks: []
+python_dependencies:
+  - "PyYAML>=6.0,<7"
 
 config_schema:
   default_pr_draft:

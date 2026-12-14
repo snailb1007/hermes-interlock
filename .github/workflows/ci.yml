@@ -18,7 +18,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install --upgrade pip pytest ruff
+      # PyYAML is a runtime dependency, not a test-only one: role-guard and
+      # worktree-gate read their shared yaml config through it. Without it the
+      # import is swallowed and the config is silently ignored, which is how
+      # this workflow first went red (state_dir fell back to the default and a
+      # mapped host looked unmapped).
+      - run: python -m pip install --upgrade pip pytest ruff pyyaml
       - run: ruff check .
       - run: ruff format --check .
       - run: python -m pytest
