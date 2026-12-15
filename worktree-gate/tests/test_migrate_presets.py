@@ -148,3 +148,16 @@ def test_migrate_presets_refuses_an_explicit_registry_that_does_not_exist(tmp_pa
     assert _run(["--board", "demo", "--from", str(missing)]) == 2
     err = capsys.readouterr().err
     assert "MANIFEST_MISSING" in err and str(missing) in err
+
+
+def test_migrate_presets_refuses_unsupported_schema_version(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    path = _board(home, repo, presets={"unit": {"command": "true"}}, schema_version=3)
+    before = path.read_bytes()
+    _env(monkeypatch, home, state)
+
+    assert _run(["--board", "demo"]) == 2
+    assert "MANIFEST_UNSUPPORTED_VERSION" in capsys.readouterr().err
+    assert path.read_bytes() == before
