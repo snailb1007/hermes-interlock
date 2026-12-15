@@ -59,9 +59,13 @@ def _fail(code: str, what: str, proc: subprocess.CompletedProcess) -> ContractEr
     return ContractError(code, f"{what}: {_oneline(raw)}")
 
 
-def _validate_task(task: str) -> None:
+def validate_task(task: str) -> None:
+    """Refuse task ids that are not safe worktree or filename segments."""
     if not TASK_ID.match(task or ""):
         raise ContractError("TASK_INVALID", repr(task))
+
+
+_validate_task = validate_task
 
 
 def _branch_ref(branch: str) -> str:

@@ -53,23 +53,49 @@ def _git_repo(repo: Path) -> str:
     return head.stdout.strip()
 
 
-def _write_board(root: Path, repo: Path, slug: str, command: str, preset: str = "slow") -> None:
+def _write_board(
+    root: Path,
+    repo: Path,
+    slug: str,
+    command: str,
+    preset: str = "slow",
+    *,
+    board_slug: str | None = None,
+    **preset_extra: Any,
+) -> None:
     if not (repo / ".git").exists():
         _git_repo(repo)
     board_dir = root / "kanban" / "boards" / slug
-    board_dir.mkdir(parents=True)
+    board_dir.mkdir(parents=True, exist_ok=True)
+    preset_body: dict[str, Any] = {"command": command, "timeout_seconds": 120}
+    preset_body.update(preset_extra)
     (board_dir / "orchestration.json").write_text(
         json.dumps(
             {
                 "schema_version": 2,
-                "board_slug": slug,
+                "board_slug": board_slug or slug,
                 "repo_root": str(repo),
                 "base_ref": "refs/heads/main",
-                "presets": {preset: {"command": command, "timeout_seconds": 120}},
+                "presets": {preset: preset_body},
             }
         ),
         encoding="utf-8",
     )
+
+
+def _setup_cli(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str = "true", preset: str = "slow", **preset_extra: Any
+) -> tuple[Path, Path, Path, Path]:
+    home, state, repo = tmp_path / "hermes", tmp_path / "state", tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    _write_board(home, repo, "alpha", command, preset=preset, **preset_extra)
+    key_path = state / "receipt.key"
+    key = key_path if key_path.exists() else evidence.keygen(key_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_GATE_STATE_DIR", str(state))
+    monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key))
+    monkeypatch.setenv("HERMES_PROFILE", "builder")
+    return home, state, repo, key
 
 
 def _cli_env(home: Path, state: Path, key: Path) -> dict[str, str]:
@@ -367,3 +393,221 @@ def test_verify_help_documents_queue_allowlist_and_grace(capsys):
     out = capsys.readouterr().out
     for needle in ("host-wide", "SAFE_ENV", "SIGKILL", "grace", "cleanup_hooks", "lock_free"):
         assert needle in out, needle
+
+
+def test_setsid_orphan_holding_pipe_does_not_wedge_verify_lock(tmp_path):
+    state = tmp_path / "state"
+    pidfile = tmp_path / "orphan.pid"
+    orphan = (
+        f"import subprocess, sys; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], "
+        f"start_new_session=True, close_fds=False); "
+        f"open({str(pidfile)!r}, 'w').write(str(p.pid))"
+    )
+    child = (
+        f"import sys; sys.stdout.write('before\\n'); sys.stdout.flush(); exec(compile({orphan!r}, '<orphan>', 'exec'))"
+    )
+    started = time.monotonic()
+    try:
+        result = verify.run_preset(
+            _preset(command=f"{shlex.quote(sys.executable)} -c {shlex.quote(child)}"),
+            board="alpha",
+            task="t1",
+            repo_root=tmp_path,
+            state_dir=state,
+            grace_seconds=0.2,
+        )
+        assert result.exit_code == 0
+        assert time.monotonic() - started < 4.0
+        assert "before" in result.output_paths[0].read_text(encoding="utf-8")
+        held = os.open(state / "verify.lock", os.O_RDWR)
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(held)
+    finally:
+        if pidfile.is_file():
+            try:
+                os.kill(int(pidfile.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+def test_same_second_runs_in_one_process_get_distinct_evidence_dirs(tmp_path):
+    state = tmp_path / "state"
+    first = verify.run_preset(
+        _preset(command="echo first"), board="alpha", task="t1", repo_root=tmp_path, state_dir=state
+    )
+    second = verify.run_preset(
+        _preset(command="echo second"), board="alpha", task="t1", repo_root=tmp_path, state_dir=state
+    )
+    assert first.evidence_dir != second.evidence_dir
+    assert first.output_paths[0].read_text(encoding="utf-8").strip() == "first"
+    assert second.output_paths[0].read_text(encoding="utf-8").strip() == "second"
+
+
+def test_timeout_still_triggers_when_child_closes_pipes_early(tmp_path):
+    state = tmp_path / "state"
+    result = verify.run_preset(
+        _preset(command="exec >/dev/null 2>&1; exec >&- 2>&-; sleep 10", timeout_seconds=1),
+        board="alpha",
+        task="t1",
+        repo_root=tmp_path,
+        state_dir=state,
+        grace_seconds=0.2,
+    )
+    assert result.timed_out is True
+    assert result.exit_code == 124
+
+
+@pytest.mark.parametrize("task", ["../escape", "a/b", ".", "", "-rf", "   "])
+def test_verify_rejects_unsafe_task_names(monkeypatch, tmp_path, capsys, task):
+    _, state, _, _ = _setup_cli(monkeypatch, tmp_path)
+    rc = cli.main(["verify", "slow", "--board", "alpha", f"--task={task}"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "TASK_INVALID" in err
+    assert not (tmp_path / "escape").exists()
+    assert not list((state / "receipts").glob("*.json")) if (state / "receipts").exists() else True
+
+
+def test_verify_rejects_env_task_traversal(monkeypatch, tmp_path, capsys):
+    _setup_cli(monkeypatch, tmp_path)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "../../evil")
+    rc = cli.main(["verify", "slow", "--board", "alpha"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "TASK_INVALID" in err
+
+
+@pytest.mark.parametrize("board", ["../escape", "bad/slug", "UPPER"])
+def test_verify_rejects_unsafe_board_slug(monkeypatch, tmp_path, capsys, board):
+    _setup_cli(monkeypatch, tmp_path)
+    rc = cli.main(["verify", "slow", "--board", board, "--task", "t1"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "MANIFEST_INVALID" in err
+
+
+def test_verify_rejects_mismatched_manifest_board_slug(monkeypatch, tmp_path, capsys):
+    home, state, repo = tmp_path / "hermes", tmp_path / "state", tmp_path / "repo"
+    repo.mkdir()
+    _write_board(home, repo, "alpha", "true", board_slug="other")
+    key = evidence.keygen(state / "receipt.key")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_GATE_STATE_DIR", str(state))
+    monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key))
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "MANIFEST_INVALID" in err
+
+
+def test_verify_and_write_receipt_reject_traversal_directly(tmp_path):
+    key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
+    receipt = evidence.build_receipt(
+        key=key,
+        board="demo",
+        task="../escape",
+        preset="unit",
+        checks=("unit",),
+        commit="a" * 40,
+        tree="b" * 40,
+        manifest_digest="sha256:" + "c" * 64,
+        exit_code=0,
+        timed_out=False,
+        started=1.0,
+        ended=2.0,
+        runner="builder",
+    )
+    with pytest.raises(ContractError) as exc:
+        verify.run_preset(_preset(), board="alpha", task="../escape", repo_root=tmp_path, state_dir=tmp_path / "state")
+    assert exc.value.code == "TASK_INVALID"
+    with pytest.raises(ContractError) as exc2:
+        evidence.write_receipt(tmp_path / "receipts", receipt, evidence.sign(key, receipt))
+    assert exc2.value.code == "TASK_INVALID"
+
+
+def test_verify_repo_override_still_forbids_key_inside_manifest_repo_root(monkeypatch, tmp_path, capsys):
+    home, state, repo, _ = _setup_cli(monkeypatch, tmp_path)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    planted = evidence.keygen(repo / "planted.key")
+    monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(planted))
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1", "--repo", str(tree)])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "RECEIPT_KEY_UNAVAILABLE" in err
+    assert not (state / "receipts").exists()
+
+
+def test_verify_cli_timeout_publishes_receipt_and_exits_2(monkeypatch, tmp_path, capsys):
+    home, _, _, key_path = _setup_cli(monkeypatch, tmp_path, command="sleep 30", timeout_seconds=0)
+    (home / "worktree-gate.yaml").write_text("cmd_timeout_seconds: 1\n", encoding="utf-8")
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "COMMAND_TIMEOUT" in captured.err
+    summary = json.loads(captured.out)
+    assert summary["timed_out"] is True
+    assert summary["exit_code"] == 124
+    receipt_path = Path(summary["receipt"])
+    assert receipt_path.is_file()
+    stored, signature = evidence.read_receipt(receipt_path)
+    assert evidence.verify(evidence.validate_key(key_path), stored, signature)
+    assert stored["result"]["exitCode"] == 124
+
+
+def test_verify_cli_negative_paths(monkeypatch, tmp_path, capsys):
+    _setup_cli(monkeypatch, tmp_path, workdir="missing-subdir")
+    rc_missing_workdir = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
+    assert rc_missing_workdir == 2
+    assert "WORKTREE_MISSING" in capsys.readouterr().err
+
+    _setup_cli(monkeypatch, tmp_path)
+    rc_unknown = cli.main(["verify", "nope", "--board", "alpha", "--task", "t1"])
+    assert rc_unknown == 2
+    assert "PRESET_UNKNOWN" in capsys.readouterr().err
+
+    monkeypatch.delenv("HERMES_GATE_EVIDENCE_KEY_FILE", raising=False)
+    (tmp_path / "state" / "receipt.key").unlink(missing_ok=True)
+    rc_nokey = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
+    assert rc_nokey == 2
+    assert "RECEIPT_KEY_UNAVAILABLE" in capsys.readouterr().err
+
+
+def test_verify_rejects_functional_only_until_implemented(monkeypatch, tmp_path, capsys):
+    _setup_cli(monkeypatch, tmp_path)
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1", "--functional-only"])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "NOT_IMPLEMENTED" in err
+
+
+def test_verify_cli_propagates_nonzero_exit_extra_safe_env_and_cleanup_output(monkeypatch, tmp_path, capsys):
+    child = (
+        "import json, os, sys; "
+        "print(json.dumps({'extra': os.environ.get('MY_EXTRA'), 'hidden': os.environ.get('HIDDEN_VAR')})); "
+        "sys.exit(7)"
+    )
+    home, _, _, key_path = _setup_cli(
+        monkeypatch,
+        tmp_path,
+        command=f"{shlex.quote(sys.executable)} -c {shlex.quote(child)}",
+        cleanup_hooks=("exit 9",),
+    )
+    (home / "worktree-gate.yaml").write_text("extra_safe_env:\n  - MY_EXTRA\n", encoding="utf-8")
+    monkeypatch.setenv("MY_EXTRA", "forwarded")
+    monkeypatch.setenv("HIDDEN_VAR", "secret")
+
+    rc = cli.main(["verify", "slow", "--board", "alpha", "--task", "t1"])
+    summary = json.loads(capsys.readouterr().out)
+    assert rc == 7
+    assert summary["exit_code"] == 7
+    assert summary["timed_out"] is False
+    assert summary["cleanup"] == ["cleanup_hooks[0] exited 9"]
+    dumped = json.loads(Path(summary["raw_output_paths"][0]).read_text(encoding="utf-8"))
+    assert dumped == {"extra": "forwarded", "hidden": None}
+    stored, signature = evidence.read_receipt(Path(summary["receipt"]))
+    assert evidence.verify(evidence.validate_key(key_path), stored, signature)
+    assert stored["result"]["exitCode"] == 7

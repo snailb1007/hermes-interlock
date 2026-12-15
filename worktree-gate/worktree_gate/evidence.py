@@ -51,6 +51,8 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ContractError
+from .manifest import BOARD_SLUG, PRESET_NAME
+from .worktrees import validate_task
 
 KEY_MIN_BYTES = 32
 KEY_MODE = 0o600
@@ -273,13 +275,24 @@ def write_receipt(receipts_dir: Path, receipt: Mapping[str, Any], signature: str
     receipt glob, flushed to disk, then published with one ``os.replace``. A
     process killed at any point leaves either no receipt or a complete one.
     """
-    receipts_dir = Path(receipts_dir)
+    receipts_dir = Path(receipts_dir).resolve()
     receipts_dir.mkdir(parents=True, exist_ok=True)
     fields = describe(receipt)
-    filename = f"{fields['board']}--{fields['task']}--{fields['commit'][:12]}--{fields['preset']}.json"
+    if not BOARD_SLUG.match(fields["board"]):
+        raise ContractError("MANIFEST_INVALID", f"board_slug {fields['board']!r}")
+    validate_task(fields["task"])
+    if not PRESET_NAME.match(fields["preset"]):
+        raise ContractError("PRESET_UNKNOWN", fields["preset"])
+    head_short = fields["commit"][:12]
+    if "/" in head_short or "\\" in head_short or ".." in head_short:
+        raise ContractError("RECEIPT_INVALID", "unsafe head in receipt")
+    filename = f"{fields['board']}--{fields['task']}--{head_short}--{fields['preset']}.json"
     if Path(filename).name != filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
         raise ContractError("RECEIPT_INVALID", f"unsafe receipt filename fields: {filename!r}")
     target = receipts_dir / filename
+    # security: ensure interpolated filename cannot escape receipts_dir
+    if target.resolve().parent != receipts_dir:
+        raise ContractError("RECEIPT_INVALID", str(target))
     body = {"receipt": dict(receipt), "signature": signature}
     payload = json.dumps(body, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(dir=receipts_dir, prefix=f".{target.stem}.", suffix=".tmp")

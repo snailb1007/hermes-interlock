@@ -369,7 +369,7 @@ def test_read_receipt_and_write_receipt_reject_non_string_sig_and_traversal(tmp_
     evil = _v2(key, task="../escape")
     with pytest.raises(ContractError) as exc:
         evidence.write_receipt(tmp_path / "receipts", evil, evidence.sign(key, evil))
-    assert exc.value.code == "RECEIPT_INVALID"
+    assert exc.value.code == "TASK_INVALID"
 
 
 def test_verify_and_review_run_reject_unsafe_task_names_and_dirty_repo(tmp_path, monkeypatch, capsys):
