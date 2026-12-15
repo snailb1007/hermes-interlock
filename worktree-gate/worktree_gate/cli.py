@@ -18,7 +18,31 @@ last, which stays optional. Receipt v2 names the signing key in
 ``builder.keyid``, so a receipt from another key fails as
 ``EVIDENCE_FOREIGN_KEY`` rather than as a tamper; a v1 receipt is refused unless
 ``--allow-v1-receipt`` is passed. ``review-run`` decides ``ready`` or
-``blocked`` from those receipts and prints the paths it used.
+``blocked`` from those receipts and prints the paths it used, then publishes its
+own decision as one more receipt (``externalParameters.preset`` ``_review``,
+``verification_signal`` ``review-run``) so the review it performed is itself
+auditable.
+
+``verification_signal`` is a signed ``externalParameters`` field naming which
+gate command observed the verification: ``verify`` for one preset run,
+``review-run`` for the review harness's decision over a task's preset receipts.
+``approve-merge`` requires it, which is why a plain ``verify`` receipt cannot be
+turned into a merge approval.
+
+Threat model: honest, not flattering. The HMAC-SHA256 key is readable by any
+agent running as the same OS user, so receipts are *integrity* evidence, not
+authenticity: this build cannot tell an operator's signature from an agent's.
+What it can do is refuse to invent consensus. ``approve-merge`` mints nothing -
+it re-derives the merge attestation from a receipt it did not sign, a head it
+read from git, and a nonce the *human* typed on ``/dev/tty``; it refuses inside
+an agent task (``HERMES_KANBAN_TASK``) and on a non-TTY. No command in this
+module signs a verdict the verification process did not observe.
+
+``migrate-presets`` and ``reclaim`` move a board's v1 leftovers forward:
+the ``name<TAB>command`` preset registry and string-valued presets become v2
+manifest objects, and a finished worktree is retired without discarding a
+branch that still carries unmerged commits. Both are idempotent and refuse on
+ambiguity instead of guessing.
 
 Commands that are specified but not implemented in this build raise
 ``NOT_IMPLEMENTED`` instead of pretending to work.
@@ -28,10 +52,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
+import secrets
+import select
 import subprocess
 import sys
+import termios
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -40,6 +69,19 @@ from . import config, evidence, manifest, verify, worktrees
 from .errors import ContractError
 
 BOARDS_SUBDIR = ("kanban", "boards")
+
+#: Signed receipt field naming which gate command observed the verification.
+SIGNAL_FIELD = "verification_signal"
+SIGNAL_VERIFY = "verify"
+SIGNAL_REVIEW_RUN = "review-run"
+
+#: Reserved preset name for a review receipt. The manifest preset grammar
+#: (``^[a-z0-9][a-z0-9-]*$``) cannot produce a leading underscore, so a board
+#: preset can never collide with it.
+REVIEW_PRESET = "_review"
+
+ATTESTATION_TTY_PATH = "/dev/tty"
+NONCE_BYTES = 4
 
 
 def resolve_board(arg_board: str | None, env: Mapping[str, str] | None = None) -> str:
@@ -80,6 +122,281 @@ def _receipt_key_path(settings: config.Settings) -> Path:
 
 def _receipt_key(settings: config.Settings, *, forbidden_roots: tuple[Path, ...] = ()) -> bytes:
     return evidence.validate_key(_receipt_key_path(settings), forbidden_roots=forbidden_roots)
+
+
+def receipt_signal(receipt: Mapping[str, Any]) -> str:
+    """The signed ``verification_signal`` of a receipt, ``""`` for pre-signal evidence."""
+    params = receipt.get("externalParameters")
+    params = params if isinstance(params, Mapping) else {}
+    value = params.get(SIGNAL_FIELD)
+    return value if isinstance(value, str) else ""
+
+
+def sign_with_signal(receipt: dict[str, Any], signal: str) -> dict[str, Any]:
+    """Stamp which command observed the verification; call before signing."""
+    params = receipt.get("externalParameters")
+    if not isinstance(params, dict):  # pragma: no cover - build_receipt always makes one
+        raise ContractError("RECEIPT_INVALID", "receipt has no externalParameters object")
+    params[SIGNAL_FIELD] = signal
+    return receipt
+
+
+class AttestationTty:
+    """The operator's controlling terminal, opened so an agent's stdin cannot answer."""
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+
+    def write(self, text: str) -> None:
+        os.write(self._fd, text.encode("utf-8"))
+
+    def read_line(self, timeout: float) -> str:
+        ready, _, _ = select.select([self._fd], [], [], timeout)
+        if not ready:
+            raise ContractError("ATTESTATION_FAILED", f"no answer on {ATTESTATION_TTY_PATH} within {timeout:g}s")
+        return os.read(self._fd, 256).decode("utf-8", "replace").strip()
+
+    def close(self) -> None:
+        try:
+            os.close(self._fd)
+        except OSError:  # pragma: no cover - already closed
+            pass
+
+
+def open_attestation_tty() -> AttestationTty:
+    """Open ``/dev/tty``; a redirected or piped invocation is refused, not guessed at."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ContractError(
+            "TTY_REQUIRED",
+            "stdin/stdout are not a terminal, so no human can attest here; run approve-merge from an "
+            "interactive shell (an agent cannot approve a merge)",
+        )
+    try:
+        fd = os.open(ATTESTATION_TTY_PATH, os.O_RDWR | os.O_NOCTTY)
+    except OSError as exc:
+        raise ContractError("TTY_REQUIRED", f"{ATTESTATION_TTY_PATH}: {exc}") from exc
+    try:
+        termios.tcflush(fd, termios.TCIFLUSH)
+    except termios.error:  # pragma: no cover - non-tty fd in tests
+        pass
+    return AttestationTty(fd)
+
+
+def resolve_task_head(layout: worktrees.Layout, task: str) -> tuple[str, str]:
+    """The commit a task would be merged from: the worktree HEAD, else the task branch."""
+    path = layout.path_for(task)
+    branch = layout.branch_for(task)
+    worktree_head = _git_field(path, "HEAD") if path.is_dir() else ""
+    branch_head = _git_field(layout.repo_root, f"refs/heads/{branch}")
+    if worktree_head and branch_head and worktree_head != branch_head:
+        raise ContractError(
+            "WORKTREE_AMBIGUOUS",
+            f"{path} is at {worktree_head}, but branch {branch} is at {branch_head}; refusing to pick one",
+        )
+    head = worktree_head or branch_head
+    if not head:
+        raise ContractError("WORKTREE_MISSING", f"neither {path} nor branch {branch} exists for {task}")
+    return head, branch
+
+
+def read_preset_registry(path: Path) -> list[tuple[str, str]]:
+    """Parse a v1 ``name<TAB>command`` preset registry, one preset per non-comment line."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ContractError("MANIFEST_MISSING", str(path)) from exc
+    except OSError as exc:
+        raise ContractError("MANIFEST_INVALID", f"{path}: {exc}") from exc
+    entries: list[tuple[str, str]] = []
+    seen: dict[str, int] = {}
+    for number, line in enumerate(raw.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        name, _, command = line.partition("\t")
+        name, command = name.strip(), command.strip()
+        if not name or not command:
+            raise ContractError("MANIFEST_INVALID", f"{path}:{number}: expected `name<TAB>command`")
+        if name in seen:
+            raise ContractError("PRESET_CONFLICT", f"{path}:{number}: {name} already declared on line {seen[name]}")
+        seen[name] = number
+        entries.append((name, command))
+    return entries
+
+
+def write_manifest_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Write a manifest only after the exact bytes have passed manifest validation."""
+    tmp = path.with_name(f"{path.name}.migrating")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    try:
+        manifest.load_manifest(tmp)
+    except ContractError:
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, path)
+    return path
+
+
+def migrate_board_presets(path: Path, registry: Path | None, *, dry_run: bool) -> dict[str, Any]:
+    """Move one board's presets from the v1 shapes to v2 objects, or refuse on ambiguity."""
+    raw = manifest.load_json(path)
+    presets = raw.get("presets", {})
+    if not isinstance(presets, Mapping):
+        raise ContractError("MANIFEST_INVALID", f"{path}: presets must be an object")
+    migrated: dict[str, Any] = {}
+    changes: list[dict[str, str]] = []
+    for name, body in presets.items():
+        if isinstance(body, str):
+            migrated[name] = {"command": body}
+            changes.append({"preset": name, "action": "converted", "command": body, "from": str(path)})
+        elif isinstance(body, Mapping):
+            migrated[name] = dict(body)
+        else:
+            raise ContractError("MANIFEST_INVALID", f"{path}: preset {name} is {type(body).__name__}")
+    if registry is not None and registry.is_file():
+        for name, command in read_preset_registry(registry):
+            existing = migrated.get(name)
+            if existing is not None:
+                have = existing.get("command") if isinstance(existing, Mapping) else None
+                if have != command:
+                    raise ContractError(
+                        "PRESET_CONFLICT",
+                        f"{registry} declares {name} = {command!r} while {path} has {have!r}; refusing to pick one",
+                    )
+                continue
+            migrated[name] = {"command": command}
+            changes.append({"preset": name, "action": "added", "command": command, "from": str(registry)})
+    version = raw.get("schema_version", 1)
+    if not isinstance(version, int) or isinstance(version, bool) or version not in (1, 2):
+        raise ContractError("MANIFEST_UNSUPPORTED_VERSION", f"{path}: schema_version {version!r}")
+    payload = dict(raw)
+    payload["presets"] = migrated
+    if version != 2:
+        payload["schema_version"] = 2
+    written = False
+    if (changes or version != 2) and not dry_run:
+        write_manifest_atomic(path, payload)
+        written = True
+    return {
+        "manifest": str(path),
+        "registry": str(registry) if registry is not None and registry.is_file() else "",
+        "schema_version": {"from": version, "to": 2},
+        "changes": changes,
+        "written": written,
+        "dry_run": dry_run,
+    }
+
+
+def cmd_migrate_presets(args: argparse.Namespace) -> int:
+    root = config.hermes_root()
+    board = resolve_board(args.board)
+    path = manifest_path(board, root)
+    if args.registry:
+        registry = Path(args.registry).expanduser()
+        if not registry.is_file():
+            raise ContractError("MANIFEST_MISSING", str(registry))
+    else:
+        registry = root / "bin" / "verify-presets.conf"
+    report = migrate_board_presets(path, registry, dry_run=bool(args.dry_run))
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        print(f"manifest {path} (schema {report['schema_version']['from']} -> {report['schema_version']['to']})")
+        print(f"registry {report['registry'] or '<none>'}")
+        for item in report["changes"]:
+            print(f"  {item['action']:9} {item['preset']:24} {item['command']}  ({item['from']})")
+        if not report["changes"]:
+            print("  unchanged")
+        if report["dry_run"]:
+            print("wrote nothing (--dry-run)")
+        else:
+            print("wrote manifest" if report["written"] else "no write")
+    return 0
+
+
+def reclaim_candidates(layout: worktrees.Layout, task: str | None) -> list[str]:
+    """The task to reclaim, or every directory under the layout's worktree dir."""
+    if task:
+        worktrees._validate_task(task)
+        return [task]
+    directory = layout.repo_root / layout.worktree_dir
+    if not directory.is_dir():
+        return []
+    return sorted(item.name for item in directory.iterdir() if item.is_dir() and not item.is_symlink())
+
+
+def plan_reclaim(layout: worktrees.Layout, task: str, entries: Mapping[Path, str], base: str) -> dict[str, str]:
+    """Decide one worktree's fate; raises instead of guessing when it cannot be judged."""
+    path = layout.path_for(task)
+    branch = layout.branch_for(task)
+    branch_ref = f"refs/heads/{branch}"
+    plan = {"task": task, "path": str(path), "branch": branch, "status": "reclaimable"}
+    if path not in entries:
+        if path.exists():
+            raise ContractError(
+                "WORKTREE_AMBIGUOUS",
+                f"{path} exists but is not a registered worktree, so its state cannot be judged; removing it could "
+                "discard work (git worktree prune first if it is a leftover)",
+            )
+        return {**plan, "status": "absent"}
+    if entries[path] != branch_ref:
+        raise ContractError(
+            "WORKTREE_INTERRUPTED",
+            f"{path} is on {entries[path] or 'a detached HEAD'}, expected {branch_ref}",
+        )
+    if worktrees._is_dirty(path):
+        raise ContractError("WORKTREE_DIRTY", f"{path} has uncommitted changes; commit or discard them first")
+    ahead = worktrees._ahead_count(layout.repo_root, base, branch_ref)
+    if ahead:
+        plural = "commit" if ahead == 1 else "commits"
+        raise ContractError(
+            "WORKTREE_DIVERGED",
+            f"{branch} has {ahead} {plural} not reachable from {layout.base_ref}; "
+            "the worktree stays and the branch is never deleted",
+        )
+    return plan
+
+
+def cmd_reclaim(args: argparse.Namespace) -> int:
+    layout, source = _layout(args)
+    worktrees._ensure_repo(layout)
+    entries = worktrees._worktree_entries(layout.repo_root)
+    base = worktrees._resolve_base(layout)
+    task = (getattr(args, "task", "") or "").strip() or None
+    candidates = reclaim_candidates(layout, task)
+    plans = [plan_reclaim(layout, name, entries, base) for name in candidates]
+    reclaimed: list[str] = []
+    if args.apply:
+        for plan in plans:
+            if plan["status"] != "reclaimable":
+                continue
+            proc = worktrees._git(layout.repo_root, "worktree", "remove", plan["path"])
+            if proc.returncode != 0:
+                raise worktrees._fail("WORKTREE_INTERRUPTED", f"git worktree remove {plan['path']}", proc)
+            plan["status"] = "reclaimed"
+            reclaimed.append(plan["path"])
+        if reclaimed:
+            worktrees._prune(layout.repo_root)
+    report = {
+        "layout": source,
+        "repo_root": str(layout.repo_root),
+        "base_ref": layout.base_ref,
+        "apply": bool(args.apply),
+        "candidates": plans,
+        "reclaimed": reclaimed,
+    }
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        verb = "reclaimed" if args.apply else "would reclaim"
+        for plan in plans:
+            print(f"  {plan['task']:24} {plan['status']:12} {plan['path']}")
+        for path in reclaimed:
+            print(f"{verb} {path}")
+        if not reclaimed:
+            print("nothing to reclaim" if not any(p["status"] == "reclaimable" for p in plans) else "dry run only")
+        print(f"branches kept: {layout.branch_prefix}<task> is never deleted")
+    return 0
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -208,6 +525,7 @@ def collect_receipts(
                 rejected.append({"path": str(path), "code": exc.code, "detail": exc.detail})
                 continue
             fields = evidence.describe(receipt)
+            fields["signal"] = receipt_signal(receipt)
             try:
                 version = evidence.check_receipt(receipt, signature, key, allow_legacy=allow_legacy, path=path)
             except ContractError as exc:
@@ -318,6 +636,17 @@ def cmd_review_run(args: argparse.Namespace) -> int:
     ready = all(item["status"] == "verified" for item in findings) and not blocking
     decision = "ready" if ready else "blocked"
     used = [item["receipt"] for item in findings if item["receipt"]]
+    review_path = publish_review_receipt(
+        key=key,
+        settings=settings,
+        board=board,
+        task=task,
+        commit=commit,
+        tree=_git_field(repo_root, f"{commit}^{{tree}}"),
+        required=required,
+        ready=ready,
+        manifest_digest=_manifest_digest(manifest_path(board, root)),
+    )
     if args.json:
         print(
             json.dumps(
@@ -329,6 +658,7 @@ def cmd_review_run(args: argparse.Namespace) -> int:
                     "required": list(required),
                     "presets": findings,
                     "receipts": used,
+                    "review_receipt": str(review_path),
                     "rejected": blocking,
                     "dirs": report["dirs"],
                 },
@@ -343,7 +673,143 @@ def cmd_review_run(args: argparse.Namespace) -> int:
         for item in blocking:
             print(f"  rejected {item['path']} ({item['code']})")
         print("receipts " + (" ".join(used) if used else "<none>"))
+        print(f"review {review_path}")
     return 0 if ready else 1
+
+
+def publish_review_receipt(
+    *,
+    key: bytes,
+    settings: config.Settings,
+    board: str,
+    task: str,
+    commit: str,
+    tree: str,
+    required: Sequence[str],
+    ready: bool,
+    manifest_digest: str,
+) -> Path:
+    """Record the review decision as a ``review-run`` receipt; it is evidence, not a verdict."""
+    now = time.time()
+    receipt = evidence.build_receipt(
+        key=key,
+        board=board,
+        task=task,
+        preset=REVIEW_PRESET,
+        checks=tuple(required),
+        commit=commit,
+        tree=tree,
+        manifest_digest=manifest_digest,
+        exit_code=0 if ready else 1,
+        timed_out=False,
+        started=now,
+        ended=now,
+        runner=SIGNAL_REVIEW_RUN,
+    )
+    sign_with_signal(receipt, SIGNAL_REVIEW_RUN)
+    return evidence.write_receipt(settings.receipts_dir, receipt, evidence.sign(key, receipt))
+
+
+def cmd_approve_merge(args: argparse.Namespace) -> int:
+    """Human-only merge attestation over a review-run receipt; this command signs nothing."""
+    if (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
+        raise ContractError(
+            "OPERATOR_ONLY",
+            "HERMES_KANBAN_TASK is set, so this runs inside an agent task; a merge approval is a human action",
+        )
+    task = (args.task or "").strip()
+    if not task:
+        raise ContractError("TASK_INVALID", "pass a task id")
+    root = config.hermes_root()
+    settings = config.load_settings(root=root)
+    board = resolve_board(args.board)
+    layout, _ = _layout(args)
+    tty = open_attestation_tty()
+    try:
+        key = _receipt_key(settings)
+        path = Path(args.receipt).expanduser()
+        receipt, signature = evidence.read_receipt(path)
+        allow_legacy = bool(args.allow_legacy_receipt)
+        evidence.check_receipt(receipt, signature, key, allow_legacy=allow_legacy, path=path)
+        fields = evidence.describe(receipt)
+        if fields["board"] != board or fields["task"] != task:
+            raise ContractError(
+                "RECEIPT_INVALID", f"{path}: attests {fields['board']}/{fields['task']}, not {board}/{task}"
+            )
+        signal = receipt_signal(receipt)
+        if signal != SIGNAL_REVIEW_RUN:
+            if signal:
+                raise ContractError(
+                    "RECEIPT_NOT_REVIEW",
+                    f"{path}: {SIGNAL_FIELD} is {signal!r}, so this is not a {SIGNAL_REVIEW_RUN} receipt",
+                )
+            if not allow_legacy:
+                raise ContractError(
+                    "EVIDENCE_SIGNAL_MISSING",
+                    f"{path}: no {SIGNAL_FIELD}; pass --allow-legacy-receipt for pre-signal evidence",
+                )
+        if fields["preset"] != REVIEW_PRESET:
+            raise ContractError(
+                "RECEIPT_NOT_REVIEW",
+                f"{path}: preset is {fields['preset']!r}, expected {REVIEW_PRESET!r}",
+            )
+        loaded = load_board(board, settings, root)
+        missing_presets = sorted(set(loaded.presets) - set(fields["checks"]))
+        if missing_presets:
+            raise ContractError(
+                "RECEIPT_INVALID",
+                f"{path}: review receipt does not cover required presets: {', '.join(missing_presets)}",
+            )
+        deps = receipt.get("resolvedDependencies")
+        attested_manifest = deps.get("manifest", "") if isinstance(deps, Mapping) else ""
+        if attested_manifest:
+            current_manifest = _manifest_digest(manifest_path(board, root))
+            if attested_manifest != current_manifest:
+                raise ContractError(
+                    "RECEIPT_INVALID",
+                    f"{path}: manifest digest {attested_manifest} does not match current {current_manifest}",
+                )
+        if fields["exit_code"] != 0:
+            raise ContractError(
+                "RECEIPT_INVALID", f"{path}: review decision exit code {fields['exit_code']}, needs 0 (ready)"
+            )
+        head, branch = resolve_task_head(layout, task)
+        attested = str(fields["commit"])
+        if attested != head:
+            raise ContractError("HEAD_DRIFT", f"{task} on {branch} is at {head}, but the receipt attests {attested}")
+        nonce = secrets.token_hex(NONCE_BYTES)
+        tty.write(
+            f"approve-merge {board}/{task}\n"
+            f"  branch  {branch}\n"
+            f"  head    {head}\n"
+            f"  receipt {path}\n"
+            f"Type the nonce to attest this merge, or anything else to refuse.\n"
+            f"nonce: {nonce}\n"
+        )
+        typed = tty.read_line(float(settings.tty_approval_timeout_seconds))
+        if not hmac.compare_digest(typed, nonce):
+            raise ContractError("ATTESTATION_FAILED", f"{board}/{task} at {head}: nonce not matched, nothing approved")
+        attestation = {
+            "attestation": "approve-merge",
+            "recorded_by": "human-operator",
+            "board": board,
+            "task": task,
+            "branch": branch,
+            "head": head,
+            "receipt": str(path),
+            "keyid": evidence.keyid(key),
+            "nonce_sha256": hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
+            "tty": ATTESTATION_TTY_PATH,
+            "attested_at": round(time.time(), 3),
+        }
+    finally:
+        tty.close()
+    if args.json:
+        print(json.dumps(attestation, sort_keys=True))
+    else:
+        print(f"approved {board}/{task} at {head} (branch {branch})")
+        print(f"attested with {path}; nothing was signed - a merge is still a human action")
+    return 0
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -401,6 +867,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         ended=result.ended,
         runner=profile,
     )
+    sign_with_signal(receipt, SIGNAL_VERIFY)
     path = evidence.write_receipt(settings.receipts_dir, receipt, evidence.sign(key, receipt))
     print(
         json.dumps(
@@ -490,15 +957,84 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     check.add_argument("--board")
     check.set_defaults(handler=cmd_check)
 
-    for name, help_text in (
-        ("migrate-presets", "report presets orphaned between .conf and manifests"),
-        ("approve-merge", "human-only TTY merge attestation"),
-        ("harvest-check", "check that a merged task was harvested"),
-        ("reclaim", "reclaim finished worktrees"),
-    ):
+    for name, help_text in (("harvest-check", "check that a merged task was harvested"),):
         sub = subs.add_parser(name, help=help_text)
         sub.add_argument("rest", nargs="*")
         sub.set_defaults(handler=lambda _a, _n=name: _not_implemented(_n))
+
+    approve = subs.add_parser(
+        "approve-merge",
+        help="human-only TTY merge attestation over a review-run receipt",
+        description=(
+            "Attest a merge as a human operator. The receipt must come from review-run (its signed "
+            "verification_signal must be 'review-run'), must be for this board and task, must record a "
+            "ready decision (exit code 0), and must attest the commit the task branch is actually at. "
+            "The command then prints a nonce on /dev/tty and requires it typed back within "
+            "tty_approval_timeout_seconds. Nothing is signed: an attestation is human input, and receipts "
+            "come from verification."
+        ),
+        epilog=(
+            "Refusals: HERMES_KANBAN_TASK set (an agent task cannot approve a merge), no interactive TTY, "
+            "a verify receipt (RECEIPT_NOT_REVIEW), a pre-signal receipt without --allow-legacy-receipt "
+            "(EVIDENCE_SIGNAL_MISSING), or a drifted head (HEAD_DRIFT, which names both commits)."
+        ),
+    )
+    approve.add_argument("task")
+    approve.add_argument("--board")
+    approve.add_argument("--repo")
+    approve.add_argument("--receipt", required=True, help="receipt file published by review-run")
+    approve.add_argument(
+        "--allow-legacy-receipt",
+        action="store_true",
+        help="accept a pre-signal receipt (v1, or v2 written before verification_signal); never a verify receipt",
+    )
+    approve.add_argument("--json", action="store_true", help="machine-readable attestation")
+    approve.set_defaults(handler=cmd_approve_merge)
+
+    migrate = subs.add_parser(
+        "migrate-presets",
+        help="convert a board's v1 presets (registry + string bodies) to v2",
+        description=(
+            "Move one board forward: presets declared as bare strings become v2 objects, schema_version "
+            "becomes 2, and presets found only in the v1 registry <hermes_root>/bin/verify-presets.conf "
+            "(name<TAB>command per line) are added. Idempotent: a second run reports no changes and writes "
+            "nothing. The manifest is replaced only after the new bytes validate."
+        ),
+        epilog=(
+            "Refusals: a preset declared with different commands in the registry and the manifest, a name "
+            "declared twice in the registry (PRESET_CONFLICT naming both paths), or an explicit --from that "
+            "does not exist (MANIFEST_MISSING). Nothing is written on a refusal."
+        ),
+    )
+    migrate.add_argument("--board")
+    migrate.add_argument(
+        "--from", dest="registry", help="v1 registry file (default <hermes_root>/bin/verify-presets.conf)"
+    )
+    migrate.add_argument("--dry-run", action="store_true", help="report the changes without writing")
+    migrate.add_argument("--json", action="store_true")
+    migrate.set_defaults(handler=cmd_migrate_presets)
+
+    reclaim = subs.add_parser(
+        "reclaim",
+        help="retire a finished worktree without discarding unmerged state",
+        description=(
+            "Remove the checkout of a task whose branch is fully reachable from the board's base ref and whose "
+            "directory is clean. The branch itself is never deleted, so nothing unmerged is ever lost. Without "
+            "TASK every directory under worktree_dir is judged. Dry run unless --apply is passed."
+        ),
+        epilog=(
+            "Refusals: uncommitted changes (WORKTREE_DIRTY), commits not on the base ref (WORKTREE_DIVERGED, names "
+            "the count), a directory sitting on another branch (WORKTREE_INTERRUPTED), or a directory that is not a "
+            "registered worktree at all (WORKTREE_AMBIGUOUS). A refusal removes nothing, not even the candidates it "
+            "could judge."
+        ),
+    )
+    reclaim.add_argument("task", nargs="?", help="task id (default: every worktree under worktree_dir)")
+    reclaim.add_argument("--board")
+    reclaim.add_argument("--repo")
+    reclaim.add_argument("--apply", action="store_true", help="actually remove the worktrees; default is a plan")
+    reclaim.add_argument("--json", action="store_true")
+    reclaim.set_defaults(handler=cmd_reclaim)
 
     prepare = subs.add_parser(
         "prepare",
