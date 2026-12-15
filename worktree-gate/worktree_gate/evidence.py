@@ -113,7 +113,9 @@ def sign(key: bytes, payload: Mapping[str, Any]) -> str:
 
 
 def verify(key: bytes, payload: Mapping[str, Any], signature: str) -> bool:
-    return hmac.compare_digest(sign(key, payload), signature.strip().lower())
+    if not isinstance(signature, str):
+        return False
+    return hmac.compare_digest(sign(key, payload).encode("ascii"), signature.strip().lower().encode("utf-8"))
 
 
 def build_receipt(
@@ -190,16 +192,23 @@ def describe(receipt: Mapping[str, Any]) -> dict[str, Any]:
     deps = deps if isinstance(deps, Mapping) else {}
     result = receipt.get("result")
     result = result if isinstance(result, Mapping) else {}
-    checks = params.get("checks") or ()
-    if isinstance(checks, str):
-        checks = (checks,)
+    raw_checks = params.get("checks")
+    if isinstance(raw_checks, str):
+        checks: tuple[Any, ...] = (raw_checks,)
+    elif isinstance(raw_checks, (list, tuple, set, frozenset)):
+        checks = tuple(raw_checks)
+    else:
+        checks = ()
     return {
         "board": str(params.get("board", receipt.get("board", ""))),
         "task": str(params.get("task", receipt.get("task", ""))),
         "preset": str(params.get("preset", receipt.get("preset", ""))),
         "checks": [str(item) for item in checks],
         "commit": str(deps.get("commit", receipt.get("head", ""))),
+        "tree": str(deps.get("tree", "")),
+        "manifest": str(deps.get("manifest", "")),
         "exit_code": result.get("exitCode", receipt.get("exit_code")),
+        "timed_out": bool(result.get("timedOut", False)),
         "recorded_at": result.get("recordedAt", receipt.get("recorded_at")),
     }
 
@@ -228,11 +237,15 @@ def check_receipt(
         missing = [name for name in V2_KEYS if name not in receipt]
         if missing:
             raise ContractError("RECEIPT_INVALID", f"{where}: missing {missing}")
+        if not all(
+            isinstance(receipt[name], Mapping) for name in ("externalParameters", "resolvedDependencies", "result")
+        ):
+            raise ContractError("RECEIPT_INVALID", f"{where}: v2 sections must be objects")
         builder = receipt["builder"]
         if not isinstance(builder, Mapping) or not all(isinstance(builder.get(f), str) for f in ("id", "keyid")):
             raise ContractError("RECEIPT_INVALID", f"{where}: builder needs id and keyid")
         current = keyid(key)
-        if not hmac.compare_digest(builder["keyid"], current):
+        if not hmac.compare_digest(builder["keyid"].encode("utf-8"), current.encode("ascii")):
             raise ContractError("EVIDENCE_FOREIGN_KEY", f"{where}: signed by {builder['keyid']}, current key {current}")
     if not verify(key, receipt, signature):
         raise ContractError("RECEIPT_INVALID", f"{where}: signature does not match the payload")
@@ -263,7 +276,10 @@ def write_receipt(receipts_dir: Path, receipt: Mapping[str, Any], signature: str
     receipts_dir = Path(receipts_dir)
     receipts_dir.mkdir(parents=True, exist_ok=True)
     fields = describe(receipt)
-    target = receipts_dir / f"{fields['board']}--{fields['task']}--{fields['commit'][:12]}--{fields['preset']}.json"
+    filename = f"{fields['board']}--{fields['task']}--{fields['commit'][:12]}--{fields['preset']}.json"
+    if Path(filename).name != filename or "/" in filename or "\\" in filename or ".." in filename or "\x00" in filename:
+        raise ContractError("RECEIPT_INVALID", f"unsafe receipt filename fields: {filename!r}")
+    target = receipts_dir / filename
     body = {"receipt": dict(receipt), "signature": signature}
     payload = json.dumps(body, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(dir=receipts_dir, prefix=f".{target.stem}.", suffix=".tmp")
@@ -290,7 +306,10 @@ def read_receipt(path: Path) -> tuple[dict[str, Any], str]:
         raise ContractError("RECEIPT_INVALID", f"{path}: malformed")
     if not isinstance(body["receipt"], Mapping):
         raise ContractError("RECEIPT_INVALID", f"{path}: receipt is not an object")
-    return dict(body["receipt"]), str(body["signature"])
+    signature = body["signature"]
+    if not isinstance(signature, str) or not signature.strip():
+        raise ContractError("RECEIPT_INVALID", f"{path}: signature must be a non-empty string")
+    return dict(body["receipt"]), signature
 
 
 def read_receipts(directory: Path) -> tuple[Path, ...]:
