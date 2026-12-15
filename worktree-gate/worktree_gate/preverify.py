@@ -23,6 +23,9 @@ Failure posture:
 * no changed paths, or ``coding`` false - silent, before touching the disk.
 * missing or stale receipt - the continue message (``receipt-missing`` /
   ``receipt-stale``).
+* uncommitted edits in the worktree (tracked or untracked) - the continue
+  message (``worktree-uncommitted``) asking for a commit and every preset: a
+  receipt signs a commit, so one at HEAD says nothing about edits not in HEAD.
 * a receipt whose own HMAC does not verify (``RECEIPT_INVALID``) - fail closed
   with a blocking directive (``receipt-tampered``), because a forged or
   corrupted receipt must not be mistaken for evidence. A receipt signed by a
@@ -41,7 +44,8 @@ returns a message.
 The gate reads only the payload keys the host sends - ``session_id``,
 ``platform``, ``model``, ``coding``, ``attempt``, ``final_response``,
 ``changed_paths`` - and stays O(1) in the letter of the code: one primary-key
-lookup in the board database, one ``git rev-parse HEAD``, and a single name
+lookup in the board database, one ``git rev-parse HEAD``, one
+``git status --porcelain``, and a single name
 prefix filter (``<board>--<task>--``) over each evidence directory instead of a
 scan of every receipt this host has ever written.
 """
@@ -86,6 +90,7 @@ PRESENT = "receipt-present"
 MISSING = "receipt-missing"
 STALE = "receipt-stale"
 TAMPERED = "receipt-tampered"
+UNCOMMITTED = "worktree-uncommitted"
 NO_CHANGES = "no-changes"
 NOT_CODING = "not-coding"
 CONTEXT_UNAVAILABLE = "context-unavailable"
@@ -135,6 +140,7 @@ class Context:
     required: tuple[str, ...]
     root: Path
     state_dir: Path
+    dirty: bool = False
 
 
 class _Unavailable(Exception):
@@ -240,6 +246,22 @@ def decide(*, coding: bool, changed: Sequence[str], env: Mapping[str, str] | Non
             note=f"{where}: {code}",
             **base,
         )
+    if context.dirty:
+        # A receipt signs a commit; edits that are not in HEAD were never verified,
+        # so no receipt at HEAD may stand in for them.
+        pending = context.required
+        commands = "; ".join(_verify_command(context, name) for name in pending)
+        return Decision(
+            code=UNCOMMITTED,
+            action="continue",
+            message=(
+                f"worktree-gate: {len(changed)} path(s) changed but {context.repo} has uncommitted changes, so no "
+                f"receipt at {context.commit[:12]} covers them. Commit the work, then run `{commands}`."
+            ),
+            note="worktree has uncommitted changes; receipts at HEAD do not cover them",
+            stale=pending,
+            **base,
+        )
     missing = tuple(name for name in context.required if name not in passed and name not in stale)
     stale_presets = tuple(name for name in context.required if name in stale and name not in passed)
     if not missing and not stale_presets:
@@ -310,6 +332,7 @@ def _context(env: Mapping[str, str] | None = None) -> Context:
         required=tuple(sorted(loaded.presets)),
         root=root,
         state_dir=settings.state_dir,
+        dirty=_git_dirty(repo),
     )
 
 
@@ -344,6 +367,23 @@ def _git_head(repo: Path) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         raise _Unavailable(f"{repo}: {exc}") from exc
     return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_dirty(repo: Path) -> bool:
+    """Whether the worktree holds edits HEAD does not (tracked or untracked)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _Unavailable(f"{repo}: {exc}") from exc
+    if proc.returncode != 0:
+        raise _Unavailable(f"{repo}: cannot read git status")
+    return bool(proc.stdout.strip())
 
 
 def _receipt_dirs(context: Context, env: Mapping[str, str] | None = None) -> tuple[Path, ...]:
