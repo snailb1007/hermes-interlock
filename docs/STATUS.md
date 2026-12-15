@@ -75,7 +75,7 @@ observer, no profile scaffolding, no bundled skills.
 | Overlay trust boundary (`PRESET_CONFLICT`, no `env_by_profile` in overlay) | not implemented |
 | `fcntl.flock` cross-platform verification on CI | unverified (CI workflow exists, never ran — no remote yet) |
 | Release: remote, tags, catalog entry with 40-hex `sha` pin | none |
-| `AGENTS.md` (agent-facing conventions) | not written; conventions live in `CONTRIBUTING.md` |
+| `AGENTS.md` (agent-facing conventions) | pointer to `docs/development/agent-contract.md` (`CONTRIBUTING.md` wins on conflict) |
 
 ## How to re-verify
 

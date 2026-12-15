@@ -10,4 +10,7 @@ build/
 .DS_Store
 # vendor agent config stays per-machine (docs/development/agent-contract.md §7)
 .claude/
-/CLAUDE.md
+CLAUDE.md
+.codex/
+opencode.json
+.clinerules
