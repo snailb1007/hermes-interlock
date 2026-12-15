@@ -8,3 +8,6 @@ dist/
 build/
 .venv/
 .DS_Store
+# vendor agent config stays per-machine (docs/development/agent-contract.md §7)
+.claude/
+/CLAUDE.md
