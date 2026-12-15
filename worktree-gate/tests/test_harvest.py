@@ -8,11 +8,14 @@ never read as a successful harvest.
 """
 
 import json
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from worktree_gate import cli
+import pytest
+from worktree_gate import cli, evidence, harvest
+from worktree_gate.errors import ContractError
 
 BOARD = "demo"
 TASK = "t1"
@@ -413,3 +416,97 @@ def test_the_manifest_ref_wins_when_the_worktree_head_is_elsewhere(tmp_path, mon
     assert head in err
     assert "refs/heads/main" in err
     assert _snapshot(repo) == before
+
+
+def test_approve_merge_populates_default_attestation_for_harvest_check(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    _board(home, repo)
+    evidence.keygen(state / "receipt.key")
+    _git(repo, "worktree", "add", "-q", "-b", f"wt/{TASK}", str(repo / ".worktrees" / TASK), "HEAD")
+    work = repo / ".worktrees" / TASK
+    head = _commit(work, "feat.txt", "feat\n")
+    _env(monkeypatch, home, state)
+
+    assert cli.main(["verify", "unit", "--board", BOARD, "--task", TASK, "--repo", str(work), "--profile", "w"]) == 0
+    capsys.readouterr()
+    assert (
+        cli.main(["review-run", "--board", BOARD, "--task", TASK, "--head", head, "--repo", str(work), "--json"]) == 0
+    )
+    review_path = json.loads(capsys.readouterr().out)["review_receipt"]
+
+    class FakeTty:
+        def __init__(self) -> None:
+            self.nonce = ""
+
+        def write(self, text: str) -> None:
+            match = re.search(r"nonce: ([0-9a-f]+)", text)
+            if match:
+                self.nonce = match.group(1)
+
+        def read_line(self, timeout: float) -> str:
+            return self.nonce
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(cli, "open_attestation_tty", FakeTty)
+    assert cli.main(["approve-merge", TASK, "--board", BOARD, "--repo", str(repo), "--receipt", review_path]) == 0
+    out = capsys.readouterr().out
+    assert str(_attestation_path(state)) in out
+    assert _attestation_path(state).is_file()
+
+    assert _run([TASK, "--board", BOARD]) == 3
+    assert "HARVEST_NOT_ANCESTOR" in capsys.readouterr().err
+
+    _git(
+        repo,
+        "-c",
+        "user.name=gate",
+        "-c",
+        "user.email=gate@example.invalid",
+        "merge",
+        "--no-ff",
+        "--no-edit",
+        f"wt/{TASK}",
+    )
+    assert _run([TASK, "--board", BOARD, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["outcome"] == "harvested"
+    assert payload["head"] == head
+
+
+def test_verdict_judges_resolved_ref_sha_even_if_ref_moves_mid_check(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    _board(home, repo)
+    _env(monkeypatch, home, state)
+    old_sha = _git(repo, "rev-parse", "HEAD")
+    side = _unmerged(repo)
+    _write_attestation(_attestation_path(state), side)
+
+    real_resolve_ref = harvest.resolve_ref
+
+    def moving_resolve_ref(repo_root: Path, ref: str) -> str:
+        resolved = real_resolve_ref(repo_root, ref)
+        assert resolved == old_sha
+        _git(repo_root, "update-ref", ref, side)
+        return resolved
+
+    monkeypatch.setattr(harvest, "resolve_ref", moving_resolve_ref)
+    assert _run(_base(repo)) == 3
+    err = capsys.readouterr().err
+    assert old_sha in err
+    entry = json.loads((state / "harvest.log").read_text(encoding="utf-8").splitlines()[0])
+    assert entry["outcome"] == "not-ancestor"
+    assert entry["ref_sha"] == old_sha
+
+
+def test_default_attestation_path_rejects_traversal(tmp_path):
+    with pytest.raises(ContractError) as board_exc:
+        harvest.default_attestation_path(tmp_path, "../other", "t1")
+    assert board_exc.value.code == "MANIFEST_INVALID"
+
+    with pytest.raises(ContractError) as task_exc:
+        harvest.default_attestation_path(tmp_path, "demo", "../t1")
+    assert task_exc.value.code == "TASK_INVALID"

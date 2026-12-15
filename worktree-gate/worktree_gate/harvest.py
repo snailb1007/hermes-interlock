@@ -1,37 +1,12 @@
-"""``harvest-check`` judges the operator-approved merge by git ancestry.
-
-A harvest is the question "is the commit a human approved actually inside the
-target ref now?" The answer is ``git merge-base --is-ancestor`` between the SHA
-named by the merge attestation and the board's configured target ref. The
-target ref is the board manifest's ``base_ref`` and nothing else: a board with
-no readable ``orchestration.json`` has no configured target ref, so the command
-refuses (contract error, exit 2) instead of falling back to ``HEAD`` - judging
-a merge against the branch you happen to stand on would answer a different
-question and print it as a harvest. The Harvest card's ``branch_name`` is never
-consulted for that decision, and the ``branch`` field of the record is carried
-along but never read: a card field is a claim somebody can edit, ancestry is an
-observation.
-
-The commit under judgement comes from the record ``approve-merge`` produced for
-this board and task. A missing or unreadable record is exit 4 - its own refusal,
-never a silent pass - so a broken setup cannot read as a successful harvest. A
-record that is about another board, task or commit is a contract error (exit 2),
-and a record present but wrong must not be mistaken for a favourable absence.
-
-Threat model: honest, not flattering. The record is unsigned JSON written after
-a human typed a nonce on ``/dev/tty``, so an agent that can write ``state_dir``
-can forge one. It names *which* commit the human approved; it does not prove a
-human approved anything. What this command gives is real only for the question
-it asks - whether that commit is inside the ref - and it is read-only: the one
-write is an audit line under ``state_dir``. It never moves, checks out, fetches
-or merges the target ref.
-"""
+"""Judge whether the operator-approved merge commit is an ancestor of the board target ref."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -43,14 +18,12 @@ from .errors import ContractError
 ATTESTATION_DIRNAME = "attestations"
 LOG_NAME = "harvest.log"
 
-#: The record kind and the only ``recorded_by`` value ``approve-merge`` produces.
 ATTESTATION_KIND = "approve-merge"
 OPERATOR = "human-operator"
 
 HARVESTED = "harvested"
 NOT_ANCESTOR = "not-ancestor"
 
-#: Exit codes this command owns; every other ``ContractError`` stays a usage error.
 EXIT_HARVESTED = 0
 EXIT_USAGE = 2
 EXIT_NOT_ANCESTOR = 3
@@ -62,11 +35,12 @@ EXIT_CODES: dict[str, int] = {
 }
 
 _SHA = re.compile(r"[0-9a-f]{7,64}")
+_SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 @dataclass(frozen=True)
 class Verdict:
-    """What the ancestry question answered, and about which two commits."""
+    """Ancestry verdict for one approved merge."""
 
     board: str
     task: str
@@ -89,13 +63,40 @@ class Verdict:
 
 
 def exit_code(code: str) -> int:
-    """The exit status for a refusal: this command's own codes, else a usage error."""
+    """Map a ContractError code to its harvest-check exit status."""
     return EXIT_CODES.get(code, EXIT_USAGE)
 
 
+def _safe_segment(value: str, code: str) -> str:
+    if not _SAFE_SEGMENT.fullmatch(value) or ".." in value:
+        raise ContractError(code, f"invalid path segment: {value!r}")
+    return value
+
+
 def default_attestation_path(state_dir: Path, board: str, task: str) -> Path:
-    """Where ``approve-merge`` records a human approval for this board and task."""
-    return Path(state_dir) / ATTESTATION_DIRNAME / board / f"{task}.json"
+    """Return the default attestation path under state_dir for a board and task."""
+    safe_board = _safe_segment(board, "MANIFEST_INVALID")
+    safe_task = _safe_segment(task, "TASK_INVALID")
+    return Path(state_dir) / ATTESTATION_DIRNAME / safe_board / f"{safe_task}.json"
+
+
+def write_attestation(state_dir: Path, board: str, task: str, record: Mapping[str, Any]) -> Path:
+    """Atomically store a merge attestation at its default path."""
+    target = default_attestation_path(state_dir, board, task)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(dict(record), indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.stem}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return target
 
 
 def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -205,7 +206,7 @@ def judge(
     committed = attested_commit(record, board=board, task=task, path=path)
     head = resolve_commit(repo_root, committed)
     ref_sha = resolve_ref(repo_root, target_ref)
-    harvested = is_ancestor(repo_root, head, target_ref)
+    harvested = is_ancestor(repo_root, head, ref_sha)
     verdict = Verdict(
         board=board,
         task=task,

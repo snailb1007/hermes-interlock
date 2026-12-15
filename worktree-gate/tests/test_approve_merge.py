@@ -258,8 +258,10 @@ def test_approve_merge_attests_with_the_nonce_and_mints_nothing(tmp_path, monkey
     assert attestation["receipt"] == str(path)
     assert attestation["nonce_sha256"]
     assert tty.nonce and tty.nonce not in json.dumps(attestation), "the nonce itself is never recorded"
-    # An attestation is human input, not a verdict: nothing is written.
+    # An attestation is human input, not a receipt: no receipt is written, and the attestation is persisted.
     assert sorted(item.name for item in (state / "receipts").iterdir()) == before
+    persisted = state / "attestations" / "demo" / "t1.json"
+    assert json.loads(persisted.read_text(encoding="utf-8")) == attestation
 
 
 def test_approve_merge_refuses_a_wrong_nonce(tmp_path, monkeypatch, capsys):
@@ -279,6 +281,7 @@ def test_approve_merge_refuses_a_wrong_nonce(tmp_path, monkeypatch, capsys):
 
     assert _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]) == 2
     assert "ATTESTATION_FAILED" in capsys.readouterr().err
+    assert not (state / "attestations" / "demo" / "t1.json").exists()
 
 
 def test_approve_merge_needs_the_legacy_flag_for_a_receipt_without_a_signal(tmp_path, monkeypatch, capsys):
@@ -353,6 +356,8 @@ def test_approve_merge_accepts_what_review_run_published(tmp_path, monkeypatch, 
     attestation = json.loads(capsys.readouterr().out)
     assert attestation["head"] == head
     assert attestation["receipt"] == str(review_path)
+    persisted = state / "attestations" / "demo" / "t1.json"
+    assert json.loads(persisted.read_text(encoding="utf-8")) == attestation
 
 
 def test_approve_merge_refuses_a_verify_preset_even_with_allow_legacy_receipt(tmp_path, monkeypatch, capsys):
@@ -444,3 +449,4 @@ def test_review_run_with_explicit_head_signs_that_commits_tree(tmp_path, monkeyp
     stored, _ = evidence.read_receipt(Path(decision["review_receipt"]))
     assert stored["resolvedDependencies"]["commit"] == first_head
     assert stored["resolvedDependencies"]["tree"] == first_tree
+
