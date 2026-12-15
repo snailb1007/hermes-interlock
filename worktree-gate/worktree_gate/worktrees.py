@@ -9,15 +9,13 @@ carries commits beyond the base ref.
 
 from __future__ import annotations
 
-import re
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import ContractError
-
-TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+from .manifest import TASK_ID
 
 
 @dataclass(frozen=True)
@@ -30,11 +28,10 @@ class Layout:
     base_ref: str = "HEAD"
 
     def path_for(self, task: str) -> Path:
-        return (self.repo_root / self.worktree_dir / task).resolve()
+        return (self.repo_root / self.worktree_dir).resolve() / task
 
     def branch_for(self, task: str) -> str:
-        prefix = self.branch_prefix.strip("/")
-        return f"{prefix}/{task}" if prefix else task
+        return f"{self.branch_prefix}{task}"
 
 
 @dataclass(frozen=True)
@@ -52,6 +49,10 @@ def _oneline(text: str) -> str:
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+
+
+def _git_dir(git_dir: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "--git-dir", str(git_dir), *args], capture_output=True, text=True, check=False)
 
 
 def _fail(code: str, what: str, proc: subprocess.CompletedProcess) -> ContractError:
@@ -73,12 +74,19 @@ def _describe(branch_ref: str) -> str:
 
 
 def discover_repo_root(start: Path | None = None) -> Path:
-    """The enclosing git work tree, used when no manifest names one."""
+    """The primary git work tree enclosing ``start``, never a linked worktree."""
     base = (start or Path.cwd()).resolve()
-    proc = _git(base, "rev-parse", "--show-toplevel")
-    if proc.returncode != 0 or not proc.stdout.strip():
+    top = _git(base, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 or not top.stdout.strip():
         raise ContractError("MANIFEST_INVALID", "no repo: pass --repo or run inside a git work tree")
-    return Path(proc.stdout.strip()).resolve()
+    common = _git(base, "rev-parse", "--git-common-dir")
+    raw = common.stdout.strip()
+    if common.returncode == 0 and raw:
+        common_dir = Path(raw) if Path(raw).is_absolute() else (base / raw)
+        common_dir = common_dir.resolve()
+        if common_dir.name == ".git":
+            return common_dir.parent
+    return Path(top.stdout.strip()).resolve()
 
 
 def _ensure_repo(layout: Layout) -> None:
@@ -144,25 +152,111 @@ def _owner(entries: dict[Path, str], branch: str) -> Path | None:
     return next((path for path, ref in entries.items() if ref == _branch_ref(branch)), None)
 
 
-def _discard_partial(repo: Path, path: Path) -> None:
-    """Undo a half-finished ``git worktree add``; only ever called for a path we created."""
+def _common_git_dir(repo: Path) -> Path:
+    proc = _git(repo, "rev-parse", "--git-common-dir")
+    raw = proc.stdout.strip()
+    if proc.returncode != 0 or not raw:
+        raise _fail("WORKTREE_INTERRUPTED", "git rev-parse --git-common-dir", proc)
+    path = Path(raw)
+    return (path if path.is_absolute() else repo / path).resolve()
+
+
+def _unregistered_admin_dir(repo: Path, path: Path) -> Path | None:
+    """Locate this repo's ``.git/worktrees/<id>`` dir for an unregistered checkout, if any."""
+    git_file = path / ".git"
+    if path.is_symlink() or not path.is_dir() or git_file.is_symlink() or not git_file.is_file():
+        return None
+    try:
+        content = git_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    line = next((row.strip() for row in content.splitlines() if row.strip().startswith("gitdir:")), "")
+    if not line:
+        return None
+    raw_target = line.split(":", 1)[1].strip()
+    if not raw_target:
+        return None
+    target = (Path(raw_target) if Path(raw_target).is_absolute() else path / raw_target).resolve()
+    worktrees_dir = _common_git_dir(repo) / "worktrees"
+    candidate: Path | None = None
+    if target.parent == worktrees_dir and target.is_dir():
+        candidate = target
+    elif target.parent.name == "worktrees":
+        maybe = worktrees_dir / target.name
+        if maybe.is_dir():
+            candidate = maybe
+    if candidate is None:
+        return None
+    gitdir_file = candidate / "gitdir"
+    recorded = gitdir_file.read_text(encoding="utf-8", errors="replace").strip() if gitdir_file.is_file() else ""
+    if recorded and Path(recorded).exists() and Path(recorded).resolve() != git_file.resolve():
+        return None
+    return candidate
+
+
+def _worktree_head(git_dir: Path) -> tuple[str, str]:
+    """Read ``(branch_ref, head_sha)`` from a worktree admin dir without mutating registration."""
+    sym = _git_dir(git_dir, "rev-parse", "--symbolic-full-name", "HEAD")
+    if sym.returncode != 0:
+        raise _fail("WORKTREE_INTERRUPTED", f"git rev-parse HEAD in {git_dir}", sym)
+    raw_ref = sym.stdout.strip()
+    branch_ref = "" if raw_ref == "HEAD" else raw_ref
+    head = _git_dir(git_dir, "rev-parse", "HEAD")
+    if head.returncode != 0 or not head.stdout.strip():
+        raise _fail("WORKTREE_INTERRUPTED", f"git rev-parse HEAD in {git_dir}", head)
+    return branch_ref, head.stdout.strip()
+
+
+def _discard_partial(repo: Path, path: Path, *, created_branch: str | None = None) -> None:
+    """Undo a half-finished ``git worktree add``; only ever called for state we created."""
     _git(repo, "worktree", "remove", "--force", str(path))
     if path.is_symlink() or path.is_file():
         path.unlink(missing_ok=True)
     elif path.exists():
         shutil.rmtree(path, ignore_errors=True)
     _git(repo, "worktree", "prune")
+    if created_branch is not None:
+        _git(repo, "branch", "-D", created_branch)
 
 
 def _add(layout: Layout, path: Path, opts: list[str], start: str | None, action: str, branch: str) -> Outcome:
-    existed = path.exists()
+    existed = path.exists() or path.is_symlink()
+    created_branch = branch if "-b" in opts and _branch_commit(layout.repo_root, branch) is None else None
     tail = [str(path)] + ([start] if start is not None else [])
     proc = _git(layout.repo_root, "worktree", "add", *opts, *tail)
     if proc.returncode == 0:
         return Outcome(path, branch, action)
     if not existed:
-        _discard_partial(layout.repo_root, path)
+        _discard_partial(layout.repo_root, path, created_branch=created_branch)
     raise _fail("WORKTREE_CREATE_FAILED", f"git worktree add {path}", proc)
+
+
+def _reject_if_diverged(layout: Layout, rev: str, target: str) -> None:
+    ahead = _ahead_count(layout.repo_root, _resolve_base(layout), rev)
+    if ahead:
+        raise ContractError(
+            "WORKTREE_DIVERGED",
+            f"{target} has {ahead} commit(s) not in {layout.base_ref}; refusing to repair it",
+        )
+
+
+def _materialize_missing(layout: Layout, path: Path, branch: str, *, refuse_diverged: bool = False) -> Outcome:
+    _prune(layout.repo_root)
+    owner = _owner(_worktree_entries(layout.repo_root), branch)
+    if owner is not None:
+        raise ContractError("WORKTREE_INTERRUPTED", f"branch {branch} is already checked out at {owner}")
+    if _branch_commit(layout.repo_root, branch) is not None:
+        if refuse_diverged:
+            _reject_if_diverged(layout, _branch_ref(branch), f"branch {branch}")
+        return _add(layout, path, [], branch, "reattached", branch)
+    return _add(layout, path, ["-b", branch], _resolve_base(layout), "created", branch)
+
+
+def _require_registered_checkout(path: Path, entry: str, branch: str) -> None:
+    if entry != _branch_ref(branch):
+        raise ContractError("WORKTREE_INTERRUPTED", f"{path} is on {_describe(entry)}, expected {branch}")
+    if path.is_symlink() or not path.is_dir() or not (path / ".git").exists():
+        raise ContractError("WORKTREE_INTERRUPTED", f"{path} is registered but missing its .git link")
 
 
 def prepare(task: str, layout: Layout) -> Outcome:
@@ -172,19 +266,12 @@ def prepare(task: str, layout: Layout) -> Outcome:
     branch = layout.branch_for(task)
     _ensure_repo(layout)
     entry = _worktree_entries(layout.repo_root).get(path)
-    if path.exists():
+    if path.exists() or path.is_symlink():
         if entry is None:
             raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and is not a registered worktree")
-        if entry != _branch_ref(branch):
-            raise ContractError("WORKTREE_INTERRUPTED", f"{path} is on {_describe(entry)}, expected {branch}")
+        _require_registered_checkout(path, entry, branch)
         return Outcome(path, branch, "unchanged")
-    _prune(layout.repo_root)
-    owner = _owner(_worktree_entries(layout.repo_root), branch)
-    if owner is not None:
-        raise ContractError("WORKTREE_INTERRUPTED", f"branch {branch} is already checked out at {owner}")
-    if _branch_commit(layout.repo_root, branch) is not None:
-        return _add(layout, path, [], branch, "reattached", branch)
-    return _add(layout, path, ["-b", branch], _resolve_base(layout), "created", branch)
+    return _materialize_missing(layout, path, branch)
 
 
 def heal(task: str, layout: Layout) -> Outcome:
@@ -193,26 +280,22 @@ def heal(task: str, layout: Layout) -> Outcome:
     path = layout.path_for(task)
     branch = layout.branch_for(task)
     _ensure_repo(layout)
-    _prune(layout.repo_root)
     entry = _worktree_entries(layout.repo_root).get(path)
-    if path.exists():
+    if path.exists() or path.is_symlink():
         if entry is None:
+            admin_dir = _unregistered_admin_dir(layout.repo_root, path)
+            if admin_dir is None:
+                raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and is not a registered worktree")
+            ref, head_sha = _worktree_head(admin_dir)
+            if ref != _branch_ref(branch):
+                raise ContractError("WORKTREE_INTERRUPTED", f"{path} is on {_describe(ref)}, expected {branch}")
+            _reject_if_diverged(layout, head_sha, str(path))
             proc = _git(layout.repo_root, "worktree", "repair", str(path))
             entry = _worktree_entries(layout.repo_root).get(path)
-            if proc.returncode != 0 or entry is None:
+            if proc.returncode != 0 or entry != _branch_ref(branch):
                 raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and could not be re-registered")
-        if entry != _branch_ref(branch):
-            raise ContractError("WORKTREE_INTERRUPTED", f"{path} is on {_describe(entry)}, expected {branch}")
-        ahead = _ahead_count(path, _resolve_base(layout), "HEAD")
-        if ahead:
-            raise ContractError(
-                "WORKTREE_DIVERGED",
-                f"{path} has {ahead} commit(s) not in {layout.base_ref}; refusing to repair it",
-            )
+        else:
+            _require_registered_checkout(path, entry, branch)
+            _reject_if_diverged(layout, _branch_ref(branch), str(path))
         return Outcome(path, branch, "dirty" if _is_dirty(path) else "healthy")
-    owner = _owner(_worktree_entries(layout.repo_root), branch)
-    if owner is not None:
-        raise ContractError("WORKTREE_INTERRUPTED", f"branch {branch} is already checked out at {owner}")
-    if _branch_commit(layout.repo_root, branch) is not None:
-        return _add(layout, path, [], branch, "reattached", branch)
-    return _add(layout, path, ["-b", branch], _resolve_base(layout), "created", branch)
+    return _materialize_missing(layout, path, branch, refuse_diverged=True)
