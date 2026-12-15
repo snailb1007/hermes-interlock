@@ -51,6 +51,8 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ContractError
+from .manifest import BOARD_SLUG, PRESET_NAME
+from .worktrees import validate_task
 
 KEY_MIN_BYTES = 32
 KEY_MODE = 0o600
@@ -254,16 +256,26 @@ def _fsync_dir(path: Path) -> None:
 
 
 def write_receipt(receipts_dir: Path, receipt: Mapping[str, Any], signature: str) -> Path:
-    """Atomically store one receipt; the file name is derived from its own payload.
-
-    The body is staged in a ``.tmp`` file that never matches the ``*.json``
-    receipt glob, flushed to disk, then published with one ``os.replace``. A
-    process killed at any point leaves either no receipt or a complete one.
-    """
-    receipts_dir = Path(receipts_dir)
-    receipts_dir.mkdir(parents=True, exist_ok=True)
+    """Atomically store one receipt; the file name is derived from its own payload."""
     fields = describe(receipt)
-    target = receipts_dir / f"{fields['board']}--{fields['task']}--{fields['commit'][:12]}--{fields['preset']}.json"
+    board = fields["board"]
+    task = fields["task"]
+    preset_name = fields["preset"]
+    head_short = fields["commit"][:12]
+    if not BOARD_SLUG.match(board or ""):
+        raise ContractError("MANIFEST_INVALID", f"board_slug {board!r}")
+    validate_task(task)
+    # security: the reserved `_review` preset is internal; the manifest grammar cannot produce it
+    if preset_name != "_review" and not PRESET_NAME.match(preset_name):
+        raise ContractError("PRESET_UNKNOWN", preset_name)
+    if "/" in head_short or "\\" in head_short or ".." in head_short:
+        raise ContractError("RECEIPT_INVALID", "unsafe head in receipt")
+    receipts_dir = Path(receipts_dir).resolve()
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    target = receipts_dir / f"{board}--{task}--{head_short}--{preset_name}.json"
+    # security: ensure interpolated filename cannot escape receipts_dir
+    if target.resolve().parent != receipts_dir:
+        raise ContractError("RECEIPT_INVALID", str(target))
     body = {"receipt": dict(receipt), "signature": signature}
     payload = json.dumps(body, indent=2, sort_keys=True) + "\n"
     fd, tmp_name = tempfile.mkstemp(dir=receipts_dir, prefix=f".{target.stem}.", suffix=".tmp")
