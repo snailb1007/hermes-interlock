@@ -254,6 +254,47 @@ def test_stale_receipt_asks_for_a_fresh_run(workspace):
     assert line["missing"] == []
 
 
+def test_uncommitted_edits_are_not_covered_by_a_receipt_at_head(workspace):
+    publish(workspace, preset="lint")
+    publish(workspace, preset="unit")
+    (workspace["repo"] / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    hook = enforce({"enforce": True})
+
+    decision = hook(**payload())
+
+    assert decision is not None
+    assert decision["action"] == "continue"
+    message = decision["message"]
+    assert "uncommitted" in message
+    assert "hermes gate verify lint" in message
+    assert "hermes gate verify unit" in message
+    (line,) = shadow_lines(workspace)
+    assert line["code"] == "worktree-uncommitted"
+    assert line["would"] == "continue"
+    assert sorted(line["stale"]) == ["lint", "unit"]
+
+
+def test_a_new_untracked_file_is_an_uncommitted_edit(workspace):
+    publish(workspace, preset="lint")
+    publish(workspace, preset="unit")
+    (workspace["repo"] / "new.py").write_text("y = 1\n", encoding="utf-8")
+    hook = enforce({"enforce": True})
+
+    assert hook(**payload(changed_paths=["new.py"])) is not None
+    assert shadow_lines(workspace)[-1]["code"] == "worktree-uncommitted"
+
+
+def test_tampering_still_blocks_over_an_uncommitted_worktree(workspace):
+    publish(workspace, preset="lint", tamper=True)
+    (workspace["repo"] / "mod.py").write_text("x = 2\n", encoding="utf-8")
+    hook = enforce({"enforce": True})
+
+    decision = hook(**payload())
+
+    assert decision is not None and decision["decision"] == "block"
+    assert shadow_lines(workspace)[-1]["code"] == "receipt-tampered"
+
+
 def test_a_failing_receipt_is_not_a_passing_receipt(workspace):
     publish(workspace, preset="lint", exit_code=1)
     publish(workspace, preset="unit")
