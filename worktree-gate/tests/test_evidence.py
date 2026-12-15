@@ -42,22 +42,36 @@ def test_validate_key_rejects_inside_workspace(tmp_path):
         evidence.validate_key(key, forbidden_roots=(tmp_path / "ws",))
 
 
+def _receipt(key, *, commit):
+    return evidence.build_receipt(
+        key=key,
+        board="demo",
+        task="t1",
+        preset="unit",
+        checks=("unit",),
+        commit=commit,
+        tree="b" * 40,
+        manifest_digest="sha256:" + "c" * 64,
+        exit_code=0,
+        timed_out=False,
+        started=1.0,
+        ended=2.0,
+        runner="builder",
+    )
+
+
 def test_sign_and_verify_roundtrip(tmp_path):
     key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
-    receipt = evidence.build_receipt(
-        board="demo", task="t1", head="a" * 40, preset="unit", exit_code=0, started=1.0, ended=2.0, runner="builder"
-    )
+    receipt = _receipt(key, commit="a" * 40)
     signature = evidence.sign(key, receipt)
     assert evidence.verify(key, receipt, signature)
-    tampered = dict(receipt, exit_code=1)
+    tampered = dict(receipt, result=dict(receipt["result"], exitCode=1))
     assert not evidence.verify(key, tampered, signature)
 
 
 def test_receipt_roundtrip(tmp_path):
     key = evidence.validate_key(evidence.keygen(tmp_path / "receipt.key"))
-    receipt = evidence.build_receipt(
-        board="demo", task="t1", head="b" * 40, preset="unit", exit_code=0, started=1.0, ended=2.0, runner="builder"
-    )
-    path = evidence.write_receipt(tmp_path / "receipts", "demo", "t1", receipt, evidence.sign(key, receipt))
+    receipt = _receipt(key, commit="b" * 40)
+    path = evidence.write_receipt(tmp_path / "receipts", receipt, evidence.sign(key, receipt))
     stored, signature = evidence.read_receipt(path)
     assert evidence.verify(key, stored, signature)
