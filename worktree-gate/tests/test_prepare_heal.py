@@ -111,7 +111,7 @@ def test_prepare_failure_leaves_no_partial_worktree(
     assert git(repo, "branch", "--list", "wt/t_badbase").stdout.strip() == ""
 
 
-@pytest.mark.parametrize("task", ["../escape", "a/b", ".", ""])
+@pytest.mark.parametrize("task", ["../escape", "a/b", ".", "", "v1.2", "a..b", "foo.lock"])
 def test_prepare_rejects_unsafe_task_names(
     hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture, task: str
 ) -> None:
@@ -220,3 +220,180 @@ def test_help_text_describes_implemented_behaviour(capsys: pytest.CaptureFixture
         out = capsys.readouterr().out.lower()
         assert expected in out, out
         assert "not implemented" not in out
+
+
+def test_prepare_honors_non_slash_branch_prefix(hermes_home: Path, repo: Path) -> None:
+    write_manifest(hermes_home, repo, branch_prefix="wt-")
+    assert cli.main(["prepare", "t_pref", "--board", "demo"]) == 0
+    path = worktree_path(repo, "t_pref")
+    assert git(path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "wt-t_pref"
+
+
+def test_prepare_inside_linked_worktree_targets_primary_repo(
+    hermes_home: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cli.main(["prepare", "t_outer", "--repo", str(repo)]) == 0
+    outer = worktree_path(repo, "t_outer")
+    monkeypatch.chdir(outer)
+
+    assert cli.main(["prepare", "t_inner"]) == 0
+    assert worktree_path(repo, "t_inner").is_dir()
+    assert not (outer / ".worktrees").exists()
+
+
+def test_prepare_and_heal_refuse_branch_checked_out_elsewhere(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    write_manifest(hermes_home, repo)
+    elsewhere = repo / ".worktrees" / "other_dir"
+    git(repo, "worktree", "add", "-b", "wt/t_else", str(elsewhere), "refs/heads/main")
+
+    for subcmd in ("prepare", "heal"):
+        rc = cli.main([subcmd, "t_else", "--board", "demo"])
+        err = capsys.readouterr().err
+        assert rc != 0
+        assert "WORKTREE_INTERRUPTED" in err
+        assert str(elsewhere) in err
+        assert not worktree_path(repo, "t_else").exists()
+
+
+@pytest.mark.parametrize("mode", ["wrong_branch", "detached"])
+def test_prepare_and_heal_refuse_wrong_branch_or_detached(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture, mode: str
+) -> None:
+    write_manifest(hermes_home, repo)
+    assert cli.main(["prepare", "t_state", "--board", "demo"]) == 0
+    path = worktree_path(repo, "t_state")
+    if mode == "wrong_branch":
+        git(path, "checkout", "-b", "other-branch")
+    else:
+        git(path, "checkout", "--detach")
+
+    for subcmd in ("prepare", "heal"):
+        rc = cli.main([subcmd, "t_state", "--board", "demo"])
+        err = capsys.readouterr().err
+        assert rc != 0
+        assert "WORKTREE_INTERRUPTED" in err
+
+
+def test_heal_repairs_moved_worktree_before_prune_and_preserves_edits(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    write_manifest(hermes_home, repo)
+    old_path = repo / ".worktrees" / "t_old"
+    git(repo, "worktree", "add", "-b", "wt/t_moved", str(old_path), "refs/heads/main")
+    target = worktree_path(repo, "t_moved")
+    shutil.move(str(old_path), str(target))
+    (target / "README.md").write_text("unsaved\n", encoding="utf-8")
+
+    assert cli.main(["heal", "t_moved", "--board", "demo"]) == 0
+    out = capsys.readouterr().out
+    assert "dirty" in out
+    assert (target / "README.md").read_text(encoding="utf-8") == "unsaved\n"
+    registered = [
+        Path(line[len("worktree ") :]).resolve()
+        for line in git(repo, "worktree", "list", "--porcelain").stdout.splitlines()
+        if line.startswith("worktree ")
+    ]
+    assert target.resolve() in registered
+
+
+def test_heal_does_not_repair_unregistered_diverged_or_wrong_branch_worktree(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    write_manifest(hermes_home, repo)
+    old_div = repo / ".worktrees" / "t_old_div"
+    git(repo, "worktree", "add", "-b", "wt/t_stale_div", str(old_div), "refs/heads/main")
+    (old_div / "work.txt").write_text("work\n", encoding="utf-8")
+    git(old_div, "add", "work.txt")
+    git(old_div, "commit", "-m", "ahead")
+    target_div = worktree_path(repo, "t_stale_div")
+    shutil.move(str(old_div), str(target_div))
+
+    rc = cli.main(["heal", "t_stale_div", "--board", "demo"])
+    err = capsys.readouterr().err
+    assert rc != 0
+    assert "WORKTREE_DIVERGED" in err
+    registered = [
+        Path(line[len("worktree ") :]).resolve()
+        for line in git(repo, "worktree", "list", "--porcelain").stdout.splitlines()
+        if line.startswith("worktree ")
+    ]
+    assert target_div.resolve() not in registered
+
+    old_wrong = repo / ".worktrees" / "t_old_wrong"
+    git(repo, "worktree", "add", "-b", "wrong_name", str(old_wrong), "refs/heads/main")
+    target_wrong = worktree_path(repo, "t_stale_wrong")
+    shutil.move(str(old_wrong), str(target_wrong))
+
+    rc = cli.main(["heal", "t_stale_wrong", "--board", "demo"])
+    err = capsys.readouterr().err
+    assert rc != 0
+    assert "WORKTREE_INTERRUPTED" in err
+    registered = [
+        Path(line[len("worktree ") :]).resolve()
+        for line in git(repo, "worktree", "list", "--porcelain").stdout.splitlines()
+        if line.startswith("worktree ")
+    ]
+    assert target_wrong.resolve() not in registered
+
+
+def test_prepare_reattaches_diverged_branch_while_heal_refuses_idempotently(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    write_manifest(hermes_home, repo)
+    assert cli.main(["prepare", "t_div", "--board", "demo"]) == 0
+    path = worktree_path(repo, "t_div")
+    (path / "work.txt").write_text("work\n", encoding="utf-8")
+    git(path, "add", "work.txt")
+    git(path, "commit", "-m", "task commit")
+    committed = head(path)
+    shutil.rmtree(path)
+    git(repo, "worktree", "prune")
+
+    for _ in range(2):
+        rc = cli.main(["heal", "t_div", "--board", "demo"])
+        err = capsys.readouterr().err
+        assert rc != 0
+        assert "WORKTREE_DIVERGED" in err
+        assert not path.exists()
+
+    assert cli.main(["prepare", "t_div", "--board", "demo"]) == 0
+    out = capsys.readouterr().out
+    assert "reattached" in out
+    assert head(path) == committed
+
+    assert cli.main(["prepare", "t_div", "--board", "demo"]) == 0
+    assert "unchanged" in capsys.readouterr().out
+
+
+def test_prepare_and_heal_preserve_dangling_symlink(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    write_manifest(hermes_home, repo)
+    (repo / ".worktrees").mkdir(parents=True)
+    link = worktree_path(repo, "t_sym")
+    link.symlink_to(repo / "nonexistent_target")
+
+    for subcmd in ("prepare", "heal"):
+        rc = cli.main([subcmd, "t_sym", "--board", "demo"])
+        err = capsys.readouterr().err
+        assert rc != 0
+        assert "WORKTREE_INTERRUPTED" in err
+        assert link.is_symlink()
+
+
+def test_prepare_cleans_created_branch_on_worktree_add_failure(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    write_manifest(hermes_home, repo)
+    hook = repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    rc = cli.main(["prepare", "t_hookfail", "--board", "demo"])
+    err = capsys.readouterr().err
+    assert rc != 0
+    assert "WORKTREE_CREATE_FAILED" in err
+    assert not worktree_path(repo, "t_hookfail").exists()
+    assert git(repo, "branch", "--list", "wt/t_hookfail").stdout.strip() == ""
