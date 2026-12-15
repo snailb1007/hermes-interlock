@@ -35,6 +35,8 @@ def resolve_board(arg_board: str | None, env: Mapping[str, str] | None = None) -
     board = (arg_board or source.get("HERMES_KANBAN_BOARD") or "").strip()
     if not board:
         raise ContractError("MANIFEST_MISSING", "no board: pass --board or set HERMES_KANBAN_BOARD")
+    if not manifest.BOARD_SLUG.match(board):
+        raise ContractError("MANIFEST_INVALID", f"board_slug {board!r}")
     return board
 
 
@@ -128,21 +130,29 @@ def _head_sha(repo_root: Path) -> str:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     """Run one preset on the host-wide queue and publish a signed receipt."""
+    if args.functional_only:
+        raise ContractError("NOT_IMPLEMENTED", "`hermes gate verify --functional-only`")
     root = config.hermes_root()
     settings = config.load_settings(root=root)
     board = resolve_board(args.board)
     loaded = load_board(board, settings, root)
+    if loaded.board_slug != board:
+        raise ContractError("MANIFEST_INVALID", f"board_slug {loaded.board_slug!r} does not match board {board!r}")
     preset = loaded.presets.get(args.preset)
     if preset is None:
         raise ContractError("PRESET_UNKNOWN", args.preset)
     task = (args.task or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if not task:
         raise ContractError("TASK_INVALID", "pass --task or set HERMES_KANBAN_TASK")
+    worktrees.validate_task(task)
     profile = (args.profile or os.environ.get("HERMES_PROFILE") or "builder").strip()
     repo_root = Path(args.repo).expanduser() if args.repo else loaded.repo_root
     if not settings.evidence_key_file:
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", "set HERMES_GATE_EVIDENCE_KEY_FILE")
-    key = evidence.validate_key(settings.evidence_key_file, forbidden_roots=(repo_root,))
+    forbidden_roots = (
+        (repo_root,) if repo_root.resolve() == loaded.repo_root.resolve() else (repo_root, loaded.repo_root)
+    )
+    key = evidence.validate_key(settings.evidence_key_file, forbidden_roots=forbidden_roots)
 
     result = verify.run_preset(
         preset,
@@ -305,10 +315,11 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         epilog=(
             "Child environment: only SAFE_ENV names, the host's extra_safe_env and the preset's env_by_profile "
             "allowlist are inherited, plus HERMES_EVIDENCE_DIR; agent tokens and other secrets never reach the "
-            "build. Timeout: preset timeout_seconds (0 means none) sends SIGTERM to the whole process group, then "
-            "SIGKILL after a grace period, and the direct child is always reaped, so no orphan or zombie survives. "
-            "cleanup_hooks run after the preset under the same supervision. Stdout and stderr are drained, bounded "
-            "and reported as raw_output_paths; the signed receipt is written atomically (tmp + rename)."
+            "build. Timeout: preset timeout_seconds (0 uses cmd_timeout_seconds; 0 there means none) sends SIGTERM "
+            "to the whole process group, then SIGKILL after a grace period, and the direct child is always reaped, "
+            "so no orphan or zombie survives. cleanup_hooks run after the preset under the same supervision. Stdout "
+            "and stderr are drained, bounded and reported as raw_output_paths; the signed receipt is written "
+            "atomically (tmp + rename)."
         ),
     )
     verify.add_argument("preset")
