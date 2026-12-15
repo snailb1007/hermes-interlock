@@ -59,6 +59,7 @@ import secrets
 import select
 import subprocess
 import sys
+import termios
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -172,6 +173,10 @@ def open_attestation_tty() -> AttestationTty:
         fd = os.open(ATTESTATION_TTY_PATH, os.O_RDWR | os.O_NOCTTY)
     except OSError as exc:
         raise ContractError("TTY_REQUIRED", f"{ATTESTATION_TTY_PATH}: {exc}") from exc
+    try:
+        termios.tcflush(fd, termios.TCIFLUSH)
+    except termios.error:  # pragma: no cover - non-tty fd in tests
+        pass
     return AttestationTty(fd)
 
 
@@ -260,6 +265,8 @@ def migrate_board_presets(path: Path, registry: Path | None, *, dry_run: bool) -
             migrated[name] = {"command": command}
             changes.append({"preset": name, "action": "added", "command": command, "from": str(registry)})
     version = raw.get("schema_version", 1)
+    if not isinstance(version, int) or isinstance(version, bool) or version not in (1, 2):
+        raise ContractError("MANIFEST_UNSUPPORTED_VERSION", f"{path}: schema_version {version!r}")
     payload = dict(raw)
     payload["presets"] = migrated
     if version != 2:
@@ -586,7 +593,7 @@ def cmd_review_run(args: argparse.Namespace) -> int:
         board=board,
         task=task,
         commit=commit,
-        tree=_git_field(repo_root, "HEAD^{tree}"),
+        tree=_git_field(repo_root, f"{commit}^{{tree}}"),
         required=required,
         ready=ready,
         manifest_digest=_manifest_digest(manifest_path(board, root)),
@@ -691,6 +698,27 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
                 raise ContractError(
                     "EVIDENCE_SIGNAL_MISSING",
                     f"{path}: no {SIGNAL_FIELD}; pass --allow-legacy-receipt for pre-signal evidence",
+                )
+        if fields["preset"] != REVIEW_PRESET:
+            raise ContractError(
+                "RECEIPT_NOT_REVIEW",
+                f"{path}: preset is {fields['preset']!r}, expected {REVIEW_PRESET!r}",
+            )
+        loaded = load_board(board, settings, root)
+        missing_presets = sorted(set(loaded.presets) - set(fields["checks"]))
+        if missing_presets:
+            raise ContractError(
+                "RECEIPT_INVALID",
+                f"{path}: review receipt does not cover required presets: {', '.join(missing_presets)}",
+            )
+        deps = receipt.get("resolvedDependencies")
+        attested_manifest = deps.get("manifest", "") if isinstance(deps, Mapping) else ""
+        if attested_manifest:
+            current_manifest = _manifest_digest(manifest_path(board, root))
+            if attested_manifest != current_manifest:
+                raise ContractError(
+                    "RECEIPT_INVALID",
+                    f"{path}: manifest digest {attested_manifest} does not match current {current_manifest}",
                 )
         if fields["exit_code"] != 0:
             raise ContractError(

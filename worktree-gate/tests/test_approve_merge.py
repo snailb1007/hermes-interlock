@@ -93,10 +93,11 @@ def _receipt(
     commit: str,
     task: str = "t1",
     board: str = "demo",
-    preset: str = "review",
+    preset: str = cli.REVIEW_PRESET,
     signal: str | None = "review-run",
     exit_code: int = 0,
     checks: tuple[str, ...] = ("lint", "unit"),
+    manifest_digest: str = "sha256:" + "c" * 64,
 ) -> dict[str, Any]:
     receipt = evidence.build_receipt(
         key=key,
@@ -106,7 +107,7 @@ def _receipt(
         checks=checks,
         commit=commit,
         tree="b" * 40,
-        manifest_digest="sha256:" + "c" * 64,
+        manifest_digest=manifest_digest,
         exit_code=exit_code,
         timed_out=False,
         started=1.0,
@@ -172,11 +173,15 @@ def test_approve_merge_refuses_a_verify_receipt(tmp_path, monkeypatch, capsys):
 def test_approve_merge_refuses_a_head_that_drifted_from_the_receipt(tmp_path, monkeypatch, capsys):
     home, state = tmp_path / "hermes", tmp_path / "state"
     repo = _repo(tmp_path)
-    _board(home, repo)
+    board_path = _board(home, repo)
     key = _key(state)
     work = _worktree(repo)
     attested = _git(work, "rev-parse", "HEAD")
-    path = _publish(state / "receipts", _receipt(key, commit=attested), key)
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=attested, manifest_digest=cli._manifest_digest(board_path)),
+        key,
+    )
     (work / "later.txt").write_text("later\n", encoding="utf-8")
     _git(work, "add", "later.txt")
     _git(work, "-c", "user.name=gate", "-c", "user.email=gate@example.invalid", "commit", "-qm", "later")
@@ -231,11 +236,15 @@ def test_approve_merge_refuses_inside_a_kanban_task(tmp_path, monkeypatch, capsy
 def test_approve_merge_attests_with_the_nonce_and_mints_nothing(tmp_path, monkeypatch, capsys):
     home, state = tmp_path / "hermes", tmp_path / "state"
     repo = _repo(tmp_path)
-    _board(home, repo)
+    board_path = _board(home, repo)
     key = _key(state)
     work = _worktree(repo)
     head = _git(work, "rev-parse", "HEAD")
-    path = _publish(state / "receipts", _receipt(key, commit=head), key)
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=head, manifest_digest=cli._manifest_digest(board_path)),
+        key,
+    )
     _env(monkeypatch, home, state)
     tty = FakeTty()
     monkeypatch.setattr(cli, "open_attestation_tty", lambda: tty)
@@ -256,11 +265,15 @@ def test_approve_merge_attests_with_the_nonce_and_mints_nothing(tmp_path, monkey
 def test_approve_merge_refuses_a_wrong_nonce(tmp_path, monkeypatch, capsys):
     home, state = tmp_path / "hermes", tmp_path / "state"
     repo = _repo(tmp_path)
-    _board(home, repo)
+    board_path = _board(home, repo)
     key = _key(state)
     work = _worktree(repo)
     head = _git(work, "rev-parse", "HEAD")
-    path = _publish(state / "receipts", _receipt(key, commit=head), key)
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=head, manifest_digest=cli._manifest_digest(board_path)),
+        key,
+    )
     _env(monkeypatch, home, state)
     monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty(answer="not-the-nonce"))
 
@@ -271,11 +284,15 @@ def test_approve_merge_refuses_a_wrong_nonce(tmp_path, monkeypatch, capsys):
 def test_approve_merge_needs_the_legacy_flag_for_a_receipt_without_a_signal(tmp_path, monkeypatch, capsys):
     home, state = tmp_path / "hermes", tmp_path / "state"
     repo = _repo(tmp_path)
-    _board(home, repo)
+    board_path = _board(home, repo)
     key = _key(state)
     work = _worktree(repo)
     head = _git(work, "rev-parse", "HEAD")
-    path = _publish(state / "receipts", _receipt(key, commit=head, signal=None), key)
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=head, signal=None, manifest_digest=cli._manifest_digest(board_path)),
+        key,
+    )
     _env(monkeypatch, home, state)
     monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty())
     base = ["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]
@@ -336,3 +353,94 @@ def test_approve_merge_accepts_what_review_run_published(tmp_path, monkeypatch, 
     attestation = json.loads(capsys.readouterr().out)
     assert attestation["head"] == head
     assert attestation["receipt"] == str(review_path)
+
+
+def test_approve_merge_refuses_a_verify_preset_even_with_allow_legacy_receipt(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    board_path = _board(home, repo)
+    key = _key(state)
+    work = _worktree(repo)
+    head = _git(work, "rev-parse", "HEAD")
+    path = _publish(
+        state / "receipts",
+        _receipt(
+            key,
+            commit=head,
+            preset="unit",
+            signal=None,
+            manifest_digest=cli._manifest_digest(board_path),
+        ),
+        key,
+    )
+    _env(monkeypatch, home, state)
+    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty())
+
+    assert (
+        _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path), "--allow-legacy-receipt"]) == 2
+    )
+    assert "RECEIPT_NOT_REVIEW" in capsys.readouterr().err
+
+
+def test_approve_merge_refuses_a_subset_review_receipt(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    board_path = _board(home, repo, presets=("lint", "unit"))
+    key = _key(state)
+    work = _worktree(repo)
+    head = _git(work, "rev-parse", "HEAD")
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=head, checks=("lint",), manifest_digest=cli._manifest_digest(board_path)),
+        key,
+    )
+    _env(monkeypatch, home, state)
+    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty())
+
+    assert _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "RECEIPT_INVALID" in err
+    assert "unit" in err
+
+
+def test_approve_merge_refuses_a_stale_manifest_digest(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    _board(home, repo)
+    key = _key(state)
+    work = _worktree(repo)
+    head = _git(work, "rev-parse", "HEAD")
+    path = _publish(
+        state / "receipts",
+        _receipt(key, commit=head, manifest_digest="sha256:" + "0" * 64),
+        key,
+    )
+    _env(monkeypatch, home, state)
+    monkeypatch.setattr(cli, "open_attestation_tty", lambda: FakeTty())
+
+    assert _approve(["t1", "--board", "demo", "--repo", str(repo), "--receipt", str(path)]) == 2
+    assert "RECEIPT_INVALID" in capsys.readouterr().err
+
+
+def test_review_run_with_explicit_head_signs_that_commits_tree(tmp_path, monkeypatch, capsys):
+    home, state = tmp_path / "hermes", tmp_path / "state"
+    repo = _repo(tmp_path)
+    _board(home, repo, presets=("unit",))
+    evidence.keygen(state / "receipt.key")
+    _git(repo, "worktree", "add", "-q", "-b", "wt/t1", str(repo / ".worktrees" / "t1"), "HEAD")
+    work = repo / ".worktrees" / "t1"
+    first_head = _git(work, "rev-parse", "HEAD")
+    first_tree = _git(work, "rev-parse", f"{first_head}^{{tree}}")
+    (work / "extra.txt").write_text("more\n", encoding="utf-8")
+    _git(work, "add", "extra.txt")
+    _git(work, "-c", "user.name=gate", "-c", "user.email=gate@example.invalid", "commit", "-qm", "second")
+    _env(monkeypatch, home, state)
+
+    assert (
+        cli.main(["review-run", "--board", "demo", "--task", "t1", "--head", first_head, "--repo", str(work), "--json"])
+        == 1
+    )
+    decision = json.loads(capsys.readouterr().out)
+    stored, _ = evidence.read_receipt(Path(decision["review_receipt"]))
+    assert stored["resolvedDependencies"]["commit"] == first_head
+    assert stored["resolvedDependencies"]["tree"] == first_tree
