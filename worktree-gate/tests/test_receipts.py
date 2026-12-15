@@ -24,7 +24,10 @@ def _v2(
     task: str = "t1",
     preset: str = "unit",
     commit: str = HEAD,
+    tree: str = "b" * 40,
+    manifest_digest: str = "sha256:" + "c" * 64,
     exit_code: int = 0,
+    timed_out: bool = False,
 ) -> dict[str, Any]:
     return evidence.build_receipt(
         key=key,
@@ -33,10 +36,10 @@ def _v2(
         preset=preset,
         checks=(preset,),
         commit=commit,
-        tree="b" * 40,
-        manifest_digest="sha256:" + "c" * 64,
+        tree=tree,
+        manifest_digest=manifest_digest,
         exit_code=exit_code,
-        timed_out=False,
+        timed_out=timed_out,
         started=1.0,
         ended=2.0,
         runner="builder",
@@ -233,9 +236,10 @@ def test_collect_rejects_a_v1_receipt_without_the_legacy_flag(tmp_path, monkeypa
 def test_review_run_is_ready_when_every_preset_has_a_passing_receipt(tmp_path, monkeypatch, capsys):
     home, state, repo = _home(tmp_path)
     _board(home, repo)
+    digest = cli._manifest_digest(cli.manifest_path("demo", home))
     key = evidence.validate_key(evidence.keygen(state / "receipt.key"))
     directory = home / "profiles" / "alpha" / "evidence"
-    paths = [_publish(directory, _v2(key, preset=name), key) for name in ("lint", "unit")]
+    paths = [_publish(directory, _v2(key, preset=name, manifest_digest=digest), key) for name in ("lint", "unit")]
     _env(monkeypatch, home, state)
 
     assert cli.main(["review-run", "--board", "demo", "--task", "t1", "--head", HEAD, "--json"]) == 0
@@ -253,8 +257,9 @@ def test_review_run_is_ready_when_every_preset_has_a_passing_receipt(tmp_path, m
 def test_review_run_blocks_and_names_the_missing_preset(tmp_path, monkeypatch, capsys):
     home, state, repo = _home(tmp_path)
     _board(home, repo)
+    digest = cli._manifest_digest(cli.manifest_path("demo", home))
     key = evidence.validate_key(evidence.keygen(state / "receipt.key"))
-    _publish(home / "profiles" / "alpha" / "evidence", _v2(key, preset="unit"), key)
+    _publish(home / "profiles" / "alpha" / "evidence", _v2(key, preset="unit", manifest_digest=digest), key)
     _env(monkeypatch, home, state)
 
     assert cli.main(["review-run", "--board", "demo", "--task", "t1", "--head", HEAD, "--json"]) == 1
@@ -267,9 +272,10 @@ def test_review_run_blocks_and_names_the_missing_preset(tmp_path, monkeypatch, c
 def test_review_run_blocks_on_a_tampered_receipt(tmp_path, monkeypatch, capsys):
     home, state, repo = _home(tmp_path)
     _board(home, repo, presets=("unit",))
+    digest = cli._manifest_digest(cli.manifest_path("demo", home))
     key = evidence.validate_key(evidence.keygen(state / "receipt.key"))
     directory = home / "profiles" / "alpha" / "evidence"
-    path = _publish(directory, _v2(key), key)
+    path = _publish(directory, _v2(key, manifest_digest=digest), key)
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload["receipt"]["result"]["exitCode"] = 1
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -320,7 +326,7 @@ def test_verify_then_collect_then_review_run_agree_on_one_receipt(tmp_path, monk
     assert decision["commit"] == head
 
 
-def test_review_run_requires_a_profile_before_it_records_a_builder_id(tmp_path, monkeypatch, capsys):
+def test_verify_requires_a_profile_before_it_records_a_builder_id(tmp_path, monkeypatch, capsys):
     home, state, repo = _home(tmp_path)
     _board(home, repo)
     evidence.keygen(state / "receipt.key")
@@ -328,3 +334,114 @@ def test_review_run_requires_a_profile_before_it_records_a_builder_id(tmp_path, 
 
     assert cli.main(["verify", "unit", "--board", "demo", "--task", "t1", "--repo", str(repo)]) == 2
     assert "PROFILE_REQUIRED" in capsys.readouterr().err
+
+
+def test_collect_handles_malformed_checks_and_non_ascii_keyid_without_crashing(tmp_path, monkeypatch, capsys):
+    home, state, _ = _home(tmp_path)
+    key = evidence.validate_key(evidence.keygen(state / "receipt.key"))
+    directory = home / "profiles" / "alpha" / "evidence"
+    bad_checks = _v2(key, preset="unit")
+    bad_checks["externalParameters"]["checks"] = 42
+    _write_raw(directory, bad_checks, evidence.sign(key, bad_checks))
+    foreign = _v2(key, preset="lint")
+    foreign["builder"]["keyid"] = "sha256:é"
+    (directory / "foreign--receipt.json").write_text(
+        json.dumps({"receipt": foreign, "signature": evidence.sign(key, foreign)}),
+        encoding="utf-8",
+    )
+    _env(monkeypatch, home, state)
+
+    assert cli.main(["collect", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert [item["preset"] for item in report["verified"]] == ["unit"]
+    assert [item["checks"] for item in report["verified"]] == [[]]
+    assert [item["code"] for item in report["rejected"]] == ["EVIDENCE_FOREIGN_KEY"]
+
+
+def test_read_receipt_and_write_receipt_reject_non_string_sig_and_traversal(tmp_path):
+    key = _key(tmp_path)
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"receipt": _v2(key), "signature": None}), encoding="utf-8")
+    with pytest.raises(ContractError) as exc:
+        evidence.read_receipt(bad)
+    assert exc.value.code == "RECEIPT_INVALID"
+
+    evil = _v2(key, task="../escape")
+    with pytest.raises(ContractError) as exc:
+        evidence.write_receipt(tmp_path / "receipts", evil, evidence.sign(key, evil))
+    assert exc.value.code == "TASK_INVALID"
+
+
+def test_verify_and_review_run_reject_unsafe_task_names_and_dirty_repo(tmp_path, monkeypatch, capsys):
+    home, state, repo = _home(tmp_path)
+    _board(home, repo, presets=("unit",))
+    evidence.keygen(state / "receipt.key")
+    _env(monkeypatch, home, state)
+
+    for bad_task in ("../escape", "a/b", ".."):
+        assert (
+            cli.main(["verify", "unit", "--board", "demo", "--task", bad_task, "--repo", str(repo), "--profile", "w"])
+            == 2
+        )
+        assert "TASK_INVALID" in capsys.readouterr().err
+        assert cli.main(["review-run", "--board", "demo", "--task", bad_task, "--head", HEAD]) == 2
+        assert "TASK_INVALID" in capsys.readouterr().err
+
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    (repo / "main.txt").write_text("main\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "main.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=gate", "-c", "user.email=gate@example.invalid", "commit", "-qm", "c"],
+        check=True,
+    )
+    (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+    assert cli.main(["verify", "unit", "--board", "demo", "--task", "t1", "--repo", str(repo), "--profile", "w"]) == 2
+    assert "WORKTREE_DIRTY" in capsys.readouterr().err
+
+
+def test_review_run_checks_manifest_timed_out_failing_corrupt_require_and_newest(tmp_path, monkeypatch, capsys):
+    home, state, repo = _home(tmp_path)
+    _board(home, repo, presets=("lint", "unit"))
+    digest = cli._manifest_digest(cli.manifest_path("demo", home))
+    key = evidence.validate_key(evidence.keygen(state / "receipt.key"))
+    alpha = home / "profiles" / "alpha" / "evidence"
+    beta = home / "profiles" / "beta" / "evidence"
+    _env(monkeypatch, home, state)
+
+    # Mismatched manifest digest is rejected as missing for the current board manifest.
+    _publish(alpha, _v2(key, preset="unit", manifest_digest="sha256:" + "0" * 64), key)
+    assert (
+        cli.main(["review-run", "--board", "demo", "--task", "t1", "--head", HEAD, "--require", "unit", "--json"]) == 1
+    )
+    assert json.loads(capsys.readouterr().out)["presets"] == [{"preset": "unit", "status": "missing", "receipt": None}]
+
+    # Failing verified receipt (non-zero exitCode or timedOut=True with exitCode=0) marks status as failing.
+    _publish(alpha, _v2(key, preset="unit", manifest_digest=digest, exit_code=0, timed_out=True), key)
+    assert (
+        cli.main(["review-run", "--board", "demo", "--task", "t1", "--head", HEAD, "--require", "unit", "--json"]) == 1
+    )
+    assert json.loads(capsys.readouterr().out)["presets"] == [{"preset": "unit", "status": "failing", "receipt": None}]
+
+    # Overwrite alpha with older pass (recordedAt=100) and put newer pass (recordedAt=200) in beta; --require narrows.
+    older = _v2(key, preset="unit", manifest_digest=digest)
+    older["result"]["recordedAt"] = 100.0
+    _publish(alpha, older, key)
+    newer = _v2(key, preset="unit", manifest_digest=digest)
+    newer["result"]["recordedAt"] = 200.0
+    newer_path = _publish(beta, newer, key)
+    assert (
+        cli.main(["review-run", "--board", "demo", "--task", "t1", "--head", HEAD, "--require", "unit", "--json"]) == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["decision"] == "ready"
+    assert report["receipts"] == [str(newer_path)]
+
+    # Corrupted JSON named for this board and task blocks review-run.
+    corrupt = alpha / "demo--t1--aaaaaaaaaaaa--lint.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    assert (
+        cli.main(["review-run", "--board", "demo", "--task", "t1", "--head", HEAD, "--require", "unit", "--json"]) == 1
+    )
+    blocked = json.loads(capsys.readouterr().out)
+    assert blocked["decision"] == "blocked"
+    assert [item["path"] for item in blocked["rejected"]] == [str(corrupt)]

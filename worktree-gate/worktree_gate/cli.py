@@ -458,6 +458,23 @@ def _git_field(repo_root: Path, rev: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def _git_dirty(repo_root: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain"], capture_output=True, text=True, check=False
+    )
+    return proc.returncode != 0 or bool(proc.stdout.strip())
+
+
+def _resolve_task(arg_task: str | None) -> str:
+    task = (arg_task or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not task:
+        raise ContractError("TASK_INVALID", "pass --task or set HERMES_KANBAN_TASK")
+    worktrees._validate_task(task)
+    if ".." in task:
+        raise ContractError("TASK_INVALID", repr(task))
+    return task
+
+
 def _manifest_digest(path: Path) -> str:
     try:
         return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -505,7 +522,7 @@ def collect_receipts(
             fields = evidence.describe(receipt)
             fields["signal"] = receipt_signal(receipt)
             try:
-                evidence.check_receipt(receipt, signature, key, allow_legacy=allow_legacy, path=path)
+                version = evidence.check_receipt(receipt, signature, key, allow_legacy=allow_legacy, path=path)
             except ContractError as exc:
                 rejected.append({**fields, "path": str(path), "code": exc.code, "detail": exc.detail})
                 continue
@@ -515,7 +532,7 @@ def collect_receipts(
                 continue
             if commit and fields["commit"] != commit:
                 continue
-            verified.append({**fields, "path": str(path)})
+            verified.append({**fields, "version": version, "path": str(path)})
     verified.sort(key=lambda item: (item["board"], item["task"], item["preset"], item["path"]))
     rejected.sort(key=lambda item: item["path"])
     return {"dirs": [str(directory) for directory in dirs], "verified": verified, "rejected": rejected}
@@ -547,19 +564,40 @@ def cmd_collect(args: argparse.Namespace) -> int:
     return 1 if report["rejected"] else 0
 
 
+def _receipt_priority(item: Mapping[str, Any]) -> tuple[float, str]:
+    raw = item.get("recorded_at")
+    stamp = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else float("-inf")
+    return (-stamp, str(item.get("path", "")))
+
+
+def _blocks_task(item: Mapping[str, Any], board: str, task: str) -> bool:
+    item_board = item.get("board")
+    item_task = item.get("task")
+    if item_board == board and item_task == task:
+        return True
+    if not item_board and not item_task:
+        name = Path(str(item.get("path", ""))).name
+        return name.startswith(f"{board}--{task}--") or "--" not in name
+    return False
+
+
 def cmd_review_run(args: argparse.Namespace) -> int:
     """Decide ready/blocked from the receipts of one task at one commit."""
     root = config.hermes_root()
     settings = config.load_settings(root=root)
     board = resolve_board(args.board)
     loaded = load_board(board, settings, root)
-    task = (args.task or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
-    if not task:
-        raise ContractError("TASK_INVALID", "pass --task or set HERMES_KANBAN_TASK")
+    task = _resolve_task(args.task)
     repo_root = Path(args.repo).expanduser() if args.repo else loaded.repo_root
     commit = (args.head or "").strip() or _git_field(repo_root, "HEAD")
     if not commit:
         raise ContractError("WORKTREE_MISSING", f"cannot resolve HEAD in {repo_root}")
+    expected_manifest = _manifest_digest(manifest_path(board, root))
+    expected_tree = _git_field(repo_root, f"{commit}^{{tree}}")
+    required = tuple(dict.fromkeys(args.require)) if args.require else tuple(sorted(loaded.presets))
+    unknown = [name for name in required if name not in loaded.presets]
+    if unknown:
+        raise ContractError("PRESET_UNKNOWN", ", ".join(unknown))
     key = _receipt_key(settings)
     report = collect_receipts(
         receipt_dirs(args, root, settings),
@@ -569,16 +607,27 @@ def cmd_review_run(args: argparse.Namespace) -> int:
         commit=commit,
         allow_legacy=args.allow_v1_receipt,
     )
-    required = tuple(args.require or sorted(loaded.presets))
     findings: list[dict[str, Any]] = []
     for preset in required:
-        candidates = [item for item in report["verified"] if item["preset"] == preset]
-        passing = [item for item in candidates if item["exit_code"] == 0]
+        candidates = [
+            item
+            for item in report["verified"]
+            if item["preset"] == preset
+            and (
+                item.get("version") == 1
+                or (
+                    item.get("manifest") == expected_manifest
+                    and (not expected_tree or item.get("tree") == expected_tree)
+                )
+            )
+        ]
+        passing = [item for item in candidates if item["exit_code"] == 0 and not item.get("timed_out")]
         if passing:
-            findings.append({"preset": preset, "status": "verified", "receipt": passing[0]["path"]})
+            chosen = min(passing, key=_receipt_priority)
+            findings.append({"preset": preset, "status": "verified", "receipt": chosen["path"]})
         else:
             findings.append({"preset": preset, "status": "failing" if candidates else "missing", "receipt": None})
-    blocking = [item for item in report["rejected"] if item.get("board") == board and item.get("task") == task]
+    blocking = [item for item in report["rejected"] if _blocks_task(item, board, task)]
     ready = all(item["status"] == "verified" for item in findings) and not blocking
     decision = "ready" if ready else "blocked"
     used = [item["receipt"] for item in findings if item["receipt"]]
@@ -800,10 +849,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     preset = loaded.presets.get(args.preset)
     if preset is None:
         raise ContractError("PRESET_UNKNOWN", args.preset)
-    task = (args.task or os.environ.get("HERMES_KANBAN_TASK") or "").strip()
-    if not task:
-        raise ContractError("TASK_INVALID", "pass --task or set HERMES_KANBAN_TASK")
-    worktrees.validate_task(task)
+    task = _resolve_task(args.task)
     profile = (args.profile or os.environ.get("HERMES_PROFILE") or "").strip()
     if not profile:
         raise ContractError("PROFILE_REQUIRED", "pass --profile or set HERMES_PROFILE")
@@ -816,6 +862,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     tree = _git_field(repo_root, "HEAD^{tree}")
     if not commit or not tree:
         raise ContractError("WORKTREE_MISSING", f"cannot read HEAD in {repo_root}")
+    if _git_dirty(repo_root):
+        raise ContractError("WORKTREE_DIRTY", f"{repo_root}: commit or clean uncommitted changes before verify")
 
     result = verify.run_preset(
         preset,
