@@ -58,7 +58,17 @@
   },
   "project_code": null,
   "phase_naming": "sequential",
-  "agent_skills": {},
+  "agent_skills": {
+    "gsd-executor": [
+      "global:superpowers:test-driven-development"
+    ],
+    "gsd-code-fixer": [
+      "global:superpowers:test-driven-development"
+    ],
+    "gsd-debugger": [
+      "global:superpowers:systematic-debugging"
+    ]
+  },
   "claude_md_path": "./AGENTS.md",
   "plan_review": {
     "source_grounding": true,
