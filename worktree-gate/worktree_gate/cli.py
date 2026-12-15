@@ -64,7 +64,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import config, evidence, manifest, verify, worktrees
+from . import config, evidence, harvest, manifest, verify, worktrees
 from .errors import ContractError
 
 BOARDS_SUBDIR = ("kanban", "boards")
@@ -727,12 +727,54 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
         }
     finally:
         tty.close()
+    written = harvest.write_attestation(settings.state_dir, board, task, attestation)
     if args.json:
         print(json.dumps(attestation, sort_keys=True))
     else:
         print(f"approved {board}/{task} at {head} (branch {branch})")
-        print(f"attested with {path}; nothing was signed - a merge is still a human action")
+        print(f"attested with {path}; wrote {written}; nothing was signed - a merge is still a human action")
     return 0
+
+
+def cmd_harvest_check(args: argparse.Namespace) -> int:
+    """Report whether the approved merge is inside the target ref, read-only."""
+    try:
+        return _harvest_check(args)
+    except ContractError as exc:
+        print(f"hermes-gate: {exc}", file=sys.stderr)
+        return harvest.exit_code(exc.code)
+
+
+def _harvest_check(args: argparse.Namespace) -> int:
+    task = (args.task or "").strip()
+    if not task:
+        raise ContractError("TASK_INVALID", "pass a task id")
+    root = config.hermes_root()
+    settings = config.load_settings(root=root)
+    board = resolve_board(args.board)
+    loaded = load_board(board, settings, root)
+    repo_root = Path(args.repo).expanduser() if args.repo else loaded.repo_root
+    path = (
+        Path(args.attestation).expanduser()
+        if args.attestation
+        else harvest.default_attestation_path(settings.state_dir, board, task)
+    )
+    record = harvest.read_record(path)
+    verdict = harvest.judge(
+        repo_root=repo_root,
+        board=board,
+        task=task,
+        target_ref=loaded.base_ref,
+        record=record,
+        path=path,
+        state_dir=settings.state_dir,
+    )
+    if args.json:
+        print(json.dumps(verdict.as_dict(), sort_keys=True))
+    else:
+        print(f"harvested {task}: {verdict.head} is an ancestor of {verdict.ref} (at {verdict.ref_sha})")
+        print(f"attested by {verdict.attestation}; the target ref was not moved or checked out")
+    return harvest.EXIT_HARVESTED
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -873,10 +915,35 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     check.add_argument("--board")
     check.set_defaults(handler=cmd_check)
 
-    for name, help_text in (("harvest-check", "check that a merged task was harvested"),):
-        sub = subs.add_parser(name, help=help_text)
-        sub.add_argument("rest", nargs="*")
-        sub.set_defaults(handler=lambda _a, _n=name: _not_implemented(_n))
+    harvest_check = subs.add_parser(
+        "harvest-check",
+        help="check that the operator-approved merge is inside the target ref",
+        description=(
+            "Answer one question, read-only: is the commit the operator approved with approve-merge an "
+            "ancestor of the board's configured target ref (the manifest base_ref)? The verdict comes from "
+            "`git merge-base --is-ancestor`; the Harvest card's branch_name is never consulted, because a card "
+            "field is a claim and ancestry is an observation. Only merge-commit and fast-forward merges preserve "
+            "the attested commit's ancestry; squash or rebase merges create a new SHA and exit 3. The target ref "
+            "is always the board's orchestration.json base_ref, so a board without a manifest is refused rather "
+            "than judged against HEAD. The merge attestation is read from "
+            "<state_dir>/attestations/<board>/<task>.json, or from --attestation for a record an operator "
+            "captured; a missing or unreadable attestation is its own refusal, never a pass. The only write is "
+            "one audit line in <state_dir>/harvest.log: the target ref is never moved, fetched or checked out."
+        ),
+        epilog=(
+            "Exit codes: 0 harvested, 3 the attested commit is not an ancestor of the ref (both sides are "
+            "named), 4 no readable attestation, 2 a usage or contract error (no orchestration.json for the "
+            "board, a record attesting another board, task or commit, or an unresolvable target ref)."
+        ),
+    )
+    harvest_check.add_argument("task")
+    harvest_check.add_argument("--board")
+    harvest_check.add_argument(
+        "--repo", help="repo root (default: the manifest repo_root; the target ref still comes from the manifest)"
+    )
+    harvest_check.add_argument("--attestation", help="attestation file (default under <state_dir>/attestations)")
+    harvest_check.add_argument("--json", action="store_true", help="machine-readable verdict")
+    harvest_check.set_defaults(handler=cmd_harvest_check)
 
     approve = subs.add_parser(
         "approve-merge",
@@ -885,9 +952,10 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "Attest a merge as a human operator. The receipt must come from review-run (its signed "
             "verification_signal must be 'review-run'), must be for this board and task, must record a "
             "ready decision (exit code 0), and must attest the commit the task branch is actually at. "
-            "The command then prints a nonce on /dev/tty and requires it typed back within "
-            "tty_approval_timeout_seconds. Nothing is signed: an attestation is human input, and receipts "
-            "come from verification."
+            "The command then prints a nonce on /dev/tty, requires it typed back within "
+            "tty_approval_timeout_seconds, and persists the record to "
+            "<state_dir>/attestations/<board>/<task>.json. Nothing is signed: an attestation is human "
+            "input, and receipts come from verification."
         ),
         epilog=(
             "Refusals: HERMES_KANBAN_TASK set (an agent task cannot approve a merge), no interactive TTY, "

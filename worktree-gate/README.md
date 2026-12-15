@@ -3,19 +3,69 @@
 One board manifest (`orchestration.json`), one host-wide verification lock, one
 receipt store shared by every profile — and a human-only merge attestation.
 
+Every command answers one question and refuses instead of guessing. A refusal
+removes nothing, moves nothing, and writes no receipt.
+
 ## Commands
 
-Implemented in this build:
+| Command | What it does |
+| --- | --- |
+| `doctor` | resolved paths, key status, manifest health |
+| `keygen` | create a 0600 HMAC key (never overwrites) |
+| `check` | validate a board manifest and list its presets |
+| `prepare` | materialize a task worktree from the manifest (idempotent) |
+| `heal` | repair a missing or stale task worktree without discarding local work |
+| `verify` | run one preset under the host-wide lock |
+| `collect` | verify signed receipts across the profiles' evidence dirs |
+| `review-run` | decide `ready` / `blocked` from a task's receipts |
+| `migrate-presets` | convert a board's v1 presets (registry + string bodies) to v2 |
+| `approve-merge` | human-only TTY merge attestation over a review-run receipt |
+| `harvest-check` | check that the operator-approved merge is inside the target ref |
+| `reclaim` | retire a finished worktree without discarding unmerged state |
+| `allowlist` | **not implemented** — registered, raises `NOT_IMPLEMENTED`, exit 2 |
+
+## Merge attestation & harvest: `approve-merge`, `harvest-check`
 
 ```bash
-hermes gate doctor [--board <slug>]     # resolved paths, key status, manifest health
-hermes gate keygen [--out <path>]       # 0600 key, never overwrites
-hermes gate check --board <slug>        # validate + materialize defaults, list presets
+hermes gate approve-merge <task> [--board <slug>] [--repo <root>]
+                                 --receipt <path> [--allow-legacy-receipt] [--json]
+hermes gate harvest-check <task> [--board <slug>] [--repo <root>]
+                                 [--attestation <path>] [--json]
 ```
 
-Specified, not implemented yet (they raise `NOT_IMPLEMENTED` with exit 2):
-`prepare`, `heal`, `verify`, `collect`, `review-run`, `allowlist`,
-`migrate-presets`, `approve-merge`, `harvest-check`, `reclaim`.
+`approve-merge` refuses inside an agent task (`HERMES_KANBAN_TASK` set) and
+without an interactive `/dev/tty`. It verifies a `review-run` receipt (signed
+`verification_signal == "review-run"`, matching board/task, exit code `0`, and
+no `HEAD_DRIFT`), prompts with a one-time nonce over `/dev/tty`, and atomically
+writes the attestation record to `<state_dir>/attestations/<board>/<task>.json`.
+
+`harvest-check` answers one read-only question: is the commit named by that
+attestation an ancestor of the board's configured target ref (`manifest.base_ref`)?
+
+- **Oracle:** resolves `manifest.base_ref` to `ref_sha` and checks
+  `git merge-base --is-ancestor <head> <ref_sha>`. Never consults the card's
+  `branch_name` or the attestation's `branch`, and refuses (`MANIFEST_MISSING`,
+  exit 2) when `orchestration.json` is absent rather than falling back to `HEAD`.
+- **Attestation input:** reads `<state_dir>/attestations/<board>/<task>.json`
+  by default, or `--attestation <path>` for a captured record.
+- **Exit codes:** `0` harvested, `3` `HARVEST_NOT_ANCESTOR` (names both sides),
+  `4` `ATTESTATION_MISSING` (absent, unreadable, or non-JSON), `2` usage or
+  contract error (`MANIFEST_MISSING`, `ATTESTATION_INVALID`, `REF_UNRESOLVED`,
+  `TASK_INVALID`).
+- **Audit log:** the only write is one JSON line appended to
+  `<state_dir>/harvest.log`; the target ref is never moved, fetched, or checked out.
+- **Supported merge strategies:** only merge-commit (`git merge --no-ff`) and
+  fast-forward merges are supported, because `harvest-check` checks ancestry of
+  the attested card branch tip `head`. Squash merges and rebases create a new
+  commit SHA with no parent pointer to `head`, so `harvest-check` exits `3`.
+
+### Merge attestation threat model
+
+Honest, not flattering: the attestation record is unsigned JSON written after a
+human types a nonce on `/dev/tty`, so an agent that can write `state_dir` can
+forge one. It names *which* commit the human approved; it does not prove a human
+approved anything. What `harvest-check` guarantees is strictly whether that
+commit is inside the target ref, and it leaves the repository untouched.
 
 ## Shared state, not profile state
 
@@ -27,7 +77,9 @@ never be shared between the builder and the reviewer. Resolution order:
 3. `<hermes_root>/worktree-gate`
 
 It is deliberately **not** under `cache/`: that directory is a worker scratch
-root, and the store that judges workers must not be writable by them.
+root, and the store that judges workers must not be writable by them. Under it:
+`verify.lock`, `locks/`, `receipts/`, `receipt.key`, `attestations/`,
+`harvest.log`.
 
 ## Overlay trust boundary
 
@@ -43,6 +95,13 @@ same OS user can read the key and sign its own receipt; only a separate OS UID
 or the keychain gives real authentication. Receipts are produced by the
 verification process itself — there is no public command that signs an arbitrary
 verdict, and `keygen` refuses to overwrite an existing key.
+
+## `pre_verify` hook
+
+Registers an advisory `pre_verify` hook (shadow mode by default, `enforce: false`)
+that checks changed paths and `HEAD` against signed receipts. Unreadable boards,
+manifests, keys, or evidence directories degrade to a warning line; only a
+tampered receipt (`RECEIPT_INVALID`) fails closed.
 
 ## Compatibility
 
