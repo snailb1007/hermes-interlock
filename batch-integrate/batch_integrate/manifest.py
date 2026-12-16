@@ -20,6 +20,7 @@ REQUIRED = ("schema_version", "board_slug", "repo_root", "base_ref", "presets")
 SUPPORTED_VERSIONS = (1, 2)
 RELATIVE_PATH = re.compile(r"^(?!/)(?!(.*/)?\.\.(/|$)).+$")
 PR_METADATA_KEY = "pr_metadata"
+INTEGRATE_KEY = "integrate"
 WORKTREE_KEY = "worktree"
 
 
@@ -71,25 +72,34 @@ def _preset(name: str, body: Any) -> Preset:
         _require(isinstance(workdir, str) and bool(RELATIVE_PATH.match(workdir)), f"preset {name!r} workdir")
     timeout = body.get("timeout_seconds")
     if timeout is not None:
-        _require(isinstance(timeout, int) and timeout >= 0, f"preset {name!r} timeout_seconds")
+        _require(
+            isinstance(timeout, int) and not isinstance(timeout, bool) and timeout >= 0,
+            f"preset {name!r} timeout_seconds",
+        )
     return Preset(name=name, command=str(command), workdir=str(workdir or ""), timeout_seconds=int(timeout or 0))
 
 
+def _nested_pr_metadata(raw: Mapping[str, Any], parent_key: str) -> dict[str, Any]:
+    parent = raw.get(parent_key)
+    if parent is None:
+        return {}
+    _require(isinstance(parent, Mapping), f"{parent_key} is not an object")
+    block = parent.get(PR_METADATA_KEY)
+    if block is None:
+        return {}
+    _require(isinstance(block, Mapping), f"{parent_key}.{PR_METADATA_KEY} is not an object")
+    return dict(block)
+
+
 def _pr_metadata(raw: Mapping[str, Any]) -> Mapping[str, Any]:
-    """``worktree.pr_metadata`` is the documented block; a top-level alias wins."""
-    worktree = raw.get(WORKTREE_KEY)
-    nested: Mapping[str, Any] = {}
-    if worktree is not None:
-        _require(isinstance(worktree, Mapping), f"{WORKTREE_KEY} is not an object")
-        block = worktree.get(PR_METADATA_KEY)
-        if block is not None:
-            _require(isinstance(block, Mapping), f"{WORKTREE_KEY}.{PR_METADATA_KEY} is not an object")
-            nested = block
+    """``integrate.pr_metadata`` is the schema-valid block; legacy aliases fill gaps."""
+    merged = _nested_pr_metadata(raw, WORKTREE_KEY)
     top = raw.get(PR_METADATA_KEY)
     if top is not None:
         _require(isinstance(top, Mapping), f"{PR_METADATA_KEY} is not an object")
-        return {**nested, **top}
-    return nested
+        merged.update(top)
+    merged.update(_nested_pr_metadata(raw, INTEGRATE_KEY))
+    return merged
 
 
 def load(path: str | Path) -> BoardManifest:
@@ -99,7 +109,7 @@ def load(path: str | Path) -> BoardManifest:
     for key in REQUIRED:
         _require(key in raw, f"missing {key}")
     version = raw["schema_version"]
-    if version not in SUPPORTED_VERSIONS:
+    if isinstance(version, bool) or version not in SUPPORTED_VERSIONS:
         raise ContractError("MANIFEST_UNSUPPORTED_VERSION", str(version))
     slug = raw["board_slug"]
     _require(isinstance(slug, str) and slug.strip() != "", "board_slug")

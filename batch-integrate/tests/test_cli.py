@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
-from batch_integrate import cli, pr_metadata
+from batch_integrate import cli, config, pr_metadata, runner
 from support import git, make_branch, make_key, make_repo, write_board, write_receipt
 
 MINIMAL = {
@@ -240,3 +240,59 @@ def test_register_registers_the_integrate_cli() -> None:
     assert calls[0][0][0] == "integrate"
     assert calls[0][0][2] is cli.setup
     assert calls[0][0][3] is cli.dispatch
+
+
+def test_pr_metadata_resolves_branch_ref_to_full_commit_for_receipt_lookup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, board = _repo_with_cards(tmp_path)
+    full_head = git(repo, "rev-parse", "card/a").stdout.strip()
+    key_path = tmp_path / "receipt.key"
+    key = make_key(key_path)
+    evidence = tmp_path / "evidence"
+    write_receipt(evidence, key, commit=full_head, preset="verify")
+    monkeypatch.setenv("HERMES_GATE_EVIDENCE_KEY_FILE", str(key_path))
+
+    code = cli.dispatch(
+        parse(
+            [
+                "pr-metadata",
+                "--manifest",
+                str(board),
+                "--head",
+                "card/a",
+                "--branch",
+                "card/a",
+                "--evidence-dir",
+                str(evidence),
+                "--json",
+            ]
+        )
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["commit"] == full_head
+    assert payload["fallback"] is False
+    assert payload["presets"] == ["verify"]
+
+
+def test_dispatch_returns_exit_two_on_unknown_command(capsys: pytest.CaptureFixture[str]) -> None:
+    code = cli.dispatch(argparse.Namespace(command="bogus"))
+
+    assert code == 2
+    assert "unknown command" in capsys.readouterr().err
+
+
+def test_config_and_runner_env_filtering_handle_host_edges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "hermes"
+    root.mkdir()
+    (root / "batch-integrate.yaml").write_text("default_pr_label: null\ndefault_pr_draft: 'false'\n", encoding="utf-8")
+
+    settings = config.load_settings(root=root)
+
+    assert settings.default_pr_label == ""
+    assert settings.default_pr_draft is False
+
+    monkeypatch.setenv("HERMES_TEST_SECRET_DO_NOT_LEAK", "secret")
+    assert "HERMES_TEST_SECRET_DO_NOT_LEAK" not in runner._filtered_env(None)

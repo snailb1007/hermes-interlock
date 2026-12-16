@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import config, gitcmd
+from . import config, gitcmd, receipt_store
+from .errors import ContractError
 from .manifest import BoardManifest
 from .receipt_store import Receipt
 
@@ -51,6 +52,7 @@ def open_pull_request(
     meta: Metadata,
     *,
     draft: bool = True,
+    head_ref: str | None = None,
     repo_root: Path | None = None,
     runner: Callable[..., object] | None = None,
 ) -> object:
@@ -65,22 +67,32 @@ def open_pull_request(
     import tempfile
 
     command = runner if runner is not None else subprocess.run
+    base = meta.base_ref.removeprefix("refs/heads/")
     handle = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8")
     try:
         handle.write(meta.body)
         handle.close()
-        arguments = ["gh", "pr", "create", "--title", meta.title, "--base", meta.base_ref, "--body-file", handle.name]
+        arguments = ["gh", "pr", "create", "--title", meta.title, "--base", base, "--body-file", handle.name]
+        if head_ref:
+            arguments.extend(["--head", head_ref])
         for label in meta.labels:
             arguments.extend(["--label", label])
         if draft:
             arguments.append("--draft")
-        return command(arguments, cwd=str(repo_root or Path.cwd()), capture_output=True, text=True, check=False)
+        try:
+            proc = command(arguments, cwd=str(repo_root or Path.cwd()), capture_output=True, text=True, check=False)
+        except FileNotFoundError as exc:
+            raise ContractError("GH_FAILED", "gh CLI is not installed or not on PATH") from exc
+        if getattr(proc, "returncode", 0) != 0:
+            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+            raise ContractError("GH_FAILED", detail or f"exit {proc.returncode}")
+        return proc
     finally:
         Path(handle.name).unlink(missing_ok=True)
 
 
 def target_ref(board: BoardManifest) -> str:
-    """``worktree.pr_metadata.base_ref`` overrides the manifest base ref for the PR."""
+    """``integrate.pr_metadata.base_ref`` overrides the manifest base ref for the PR."""
     return str(board.pr_metadata.get("base_ref") or board.base_ref)
 
 
@@ -211,9 +223,13 @@ def build(
 ) -> Metadata:
     """Derive a conventional title and a factual body for one integrated head."""
     settings = settings or config.Settings()
-    relevant = tuple(item for item in chain if item.commit == head)
-    verified = tuple(item for item in relevant if item.verified)
-    ignored = tuple(item for item in relevant if not item.verified)
+    relevant = tuple(item for item in chain if item.commit == head and item.board in ("", board.slug))
+    verified = receipt_store.for_commit(relevant, head, board=board.slug)
+    ignored = tuple(
+        item if not item.verified else replace(item, verified=False, error="EVIDENCE_NONZERO_EXIT")
+        for item in relevant
+        if not (item.verified and item.exit_code == 0)
+    )
     presets = tuple(sorted({item.preset for item in verified}))
     cited = tuple(sorted(item.path.name for item in verified))
     sections = required_sections(board, settings)

@@ -21,6 +21,7 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "RECEIPT_INVALID": "Receipt signature or payload does not verify.",
     "EVIDENCE_FOREIGN_KEY": "Receipt was signed by a different key than the one in use.",
     "GH_DISABLED": "Opening a pull request is opt-in; pass the explicit gh flag.",
+    "GH_FAILED": "Creating the pull request with gh failed.",
 }
 
 

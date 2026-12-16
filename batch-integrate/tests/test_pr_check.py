@@ -57,6 +57,8 @@ def test_body_lint_requires_every_configured_h2_section() -> None:
     assert _codes(violations) == ["BODY_MISSING_SECTION", "BODY_MISSING_SECTION"]
     assert "Evidence" in violations[0].detail
     assert "Merge Danger" in violations[1].detail
+    prose = "prose ## Summary\n## Evidence\n## Merge Danger\n"
+    assert _codes(pr_check.lint_body(prose, required_sections=SECTIONS)) == ["BODY_MISSING_SECTION"]
     assert pr_check.lint_body("## Summary\n## Evidence\n## Merge Danger\n", required_sections=SECTIONS) == ()
 
 
@@ -155,3 +157,39 @@ def test_version_ranges_are_compared_numerically() -> None:
     assert pr_check.satisfies("0.1.9", ">=0.2.0,<1.0") is False
     assert pr_check.satisfies("0.2.0", "") is True
     assert pr_check.satisfies("0.2.0", "==0.2.0") is True
+
+
+def test_requires_plugins_parses_version_range_before_id() -> None:
+    manifest_text = (
+        "name: kanban-ops\n"
+        "version: 0.4.0\n"
+        "requires_plugins:\n"
+        '  - version_range: ">=0.3.0,<1.0"\n'
+        "    id: batch-integrate\n"
+    )
+    parsed = pr_check.parse_manifest("kanban-ops", manifest_text)
+    assert parsed is not None
+    assert parsed.requires == (("batch-integrate", ">=0.3.0,<1.0"),)
+
+
+def test_manifest_lint_ignores_modules_changed_only_on_target_branch(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    _seed(repo)
+    make_branch(
+        repo,
+        "card/mod-a",
+        {
+            "worktree-gate/plugin.yaml": _module("worktree-gate", "0.3.0"),
+            "worktree-gate/new.py": "OK = True\n",
+        },
+        message="feat(gate): worktree-gate 0.3.0",
+    )
+    # Advance base branch (main) in another module without bumping its version yet.
+    (repo / "role-guard" / "unrelated.py").write_text("X = 1\n", encoding="utf-8")
+    git(repo, "add", "role-guard/unrelated.py")
+    git(repo, "commit", "-qm", "chore(role): advance main")
+    head = git(repo, "rev-parse", "card/mod-a").stdout.strip()
+
+    violations = pr_check.lint_manifests(repo, base_ref="refs/heads/main", head=head)
+
+    assert violations == ()

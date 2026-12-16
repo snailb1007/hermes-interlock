@@ -14,7 +14,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from . import config, manifest, pr_check, pr_metadata, receipt_store, runner
+from . import config, gitcmd, manifest, pr_check, pr_metadata, receipt_store, runner
 from .errors import ContractError
 
 COMMANDS = ("run", "pr-metadata", "pr-check")
@@ -45,6 +45,7 @@ def setup(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     meta.add_argument("--out", help="write the body to this file")
     meta.add_argument("--json", action="store_true")
     meta.add_argument("--open-pr", action="store_true", help="run `gh pr create` (opt-in, disabled by default)")
+    meta.add_argument("--head-branch", help="source branch name passed as `gh pr create --head`")
     meta.add_argument("--draft", dest="draft", action="store_true", default=None)
     meta.add_argument("--no-draft", dest="draft", action="store_false")
 
@@ -101,9 +102,14 @@ def _run(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _resolve_head(repo_root: Path, head: str) -> str:
+    return gitcmd.run(repo_root, "rev-parse", "--verify", f"{head}^{{commit}}").strip()
+
+
 def _pr_metadata(args: argparse.Namespace) -> int:
     board = _board(args)
     settings = config.load_settings()
+    head = _resolve_head(board.repo_root, args.head)
     key: bytes | None = None
     try:
         key = receipt_store.validate_key(receipt_store.key_path(settings))
@@ -113,14 +119,19 @@ def _pr_metadata(args: argparse.Namespace) -> int:
     chain = receipt_store.collect(directories, key=key)
     meta = pr_metadata.build(
         board,
-        head=args.head,
+        head=head,
         branches=tuple(args.branch),
         chain=chain,
         settings=settings,
     )
     draft = settings.default_pr_draft if args.draft is None else bool(args.draft)
     if args.open_pr:
-        pr_metadata.open_pull_request(meta, draft=draft, repo_root=board.repo_root)
+        pr_metadata.open_pull_request(
+            meta,
+            draft=draft,
+            head_ref=args.head_branch,
+            repo_root=board.repo_root,
+        )
     if args.out:
         Path(args.out).expanduser().write_text(meta.body, encoding="utf-8")
     if args.json:
@@ -149,6 +160,7 @@ def _pr_check(args: argparse.Namespace) -> int:
         base_ref = args.base
         sections = settings.require_pr_body_sections
         limit = settings.title_max_length
+    head = _resolve_head(repo_root, args.head) if (repo_root is not None and base_ref and args.head) else args.head
     violations = pr_check.check(
         title=args.title,
         body=body,
@@ -156,7 +168,7 @@ def _pr_check(args: argparse.Namespace) -> int:
         max_length=limit,
         repo_root=repo_root,
         base_ref=base_ref,
-        head=args.head,
+        head=head,
     )
     if args.json:
         print(json.dumps([{"code": item.code, "detail": item.detail} for item in violations]))
@@ -169,10 +181,10 @@ def _pr_check(args: argparse.Namespace) -> int:
 def dispatch(args: argparse.Namespace) -> int:
     """Run the selected subcommand; a contract error exits 2, a lint exits 1."""
     handlers = {"run": _run, "pr-metadata": _pr_metadata, "pr-check": _pr_check}
-    handler = handlers.get(getattr(args, "command", ""))
-    if handler is None:
-        raise ContractError("MANIFEST_INVALID", f"unknown command {getattr(args, 'command', '')!r}")
     try:
+        handler = handlers.get(getattr(args, "command", ""))
+        if handler is None:
+            raise ContractError("MANIFEST_INVALID", f"unknown command {getattr(args, 'command', '')!r}")
         return handler(args)
     except ContractError as exc:
         print(str(exc), file=sys.stderr)

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from batch_integrate import config, pr_metadata, receipt_store
 from batch_integrate import manifest as board_manifest
+from batch_integrate.errors import ContractError
 from support import git, make_branch, make_key, make_repo, write_board, write_receipt
 
 SECTIONS = ("## Summary", "## Evidence", "## Merge Danger")
@@ -158,3 +161,63 @@ def test_title_is_truncated_to_the_configured_limit(tmp_path: Path) -> None:
 
     assert len(title) <= 12
     assert title.strip() == title
+
+
+def test_failing_and_foreign_board_receipts_never_produce_verified_evidence(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    key = make_key(tmp_path / "receipt.key")
+    evidence = tmp_path / "evidence"
+    write_receipt(evidence, key, commit=head, board="demo", preset="verify", exit_code=1)
+    write_receipt(evidence, key, commit=head, board="other-board", preset="lint", exit_code=0)
+    collected = receipt_store.collect([evidence], key=key)
+
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/alpha",),
+        chain=collected,
+        settings=_settings(tmp_path),
+    )
+
+    assert meta.fallback is True
+    assert meta.presets == ()
+    assert meta.receipts == ()
+    assert "Fallback (pre-receipt path)" in meta.body
+    assert "EVIDENCE_NONZERO_EXIT" in meta.body
+
+
+def test_open_pull_request_passes_head_strips_refs_heads_and_raises_on_gh_failure(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    meta = pr_metadata.build(
+        board,
+        head=head,
+        branches=("card/alpha",),
+        chain=(),
+        settings=_settings(tmp_path),
+    )
+    recorded: list[list[str]] = []
+
+    def ok_runner(args: list[str], **_kwargs: object) -> SimpleNamespace:
+        recorded.append(args)
+        return SimpleNamespace(returncode=0, stdout="https://github.com/org/repo/pull/1\n", stderr="")
+
+    pr_metadata.open_pull_request(meta, draft=True, head_ref="card/alpha", repo_root=repo, runner=ok_runner)
+    assert "--base" in recorded[0] and recorded[0][recorded[0].index("--base") + 1] == "main"
+    assert "--head" in recorded[0] and recorded[0][recorded[0].index("--head") + 1] == "card/alpha"
+
+    def fail_runner(_args: list[str], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(returncode=1, stdout="", stderr="not authenticated")
+
+    with pytest.raises(ContractError) as exc:
+        pr_metadata.open_pull_request(meta, repo_root=repo, runner=fail_runner)
+    assert exc.value.code == "GH_FAILED"
+    assert "not authenticated" in exc.value.detail
+
+    def missing_runner(_args: list[str], **_kwargs: object) -> SimpleNamespace:
+        raise FileNotFoundError("gh")
+
+    with pytest.raises(ContractError) as missing:
+        pr_metadata.open_pull_request(meta, repo_root=repo, runner=missing_runner)
+    assert missing.value.code == "GH_FAILED"

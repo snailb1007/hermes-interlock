@@ -226,8 +226,19 @@ def collect(
     return tuple(seen[resolved] for resolved in sorted(seen))
 
 
-def for_commit(chain: Sequence[Receipt], commit: str, *, require_pass: bool = True) -> tuple[Receipt, ...]:
-    """Verified receipts that name exactly this commit; passing ones by default."""
+def for_commit(
+    chain: Sequence[Receipt],
+    commit: str,
+    *,
+    board: str | None = None,
+    require_pass: bool = True,
+) -> tuple[Receipt, ...]:
+    """Verified receipts matching this commit (and board when given); passing ones by default."""
     return tuple(
-        item for item in chain if item.verified and item.commit == commit and (not require_pass or item.exit_code == 0)
+        item
+        for item in chain
+        if item.verified
+        and item.commit == commit
+        and (board is None or item.board == board)
+        and (not require_pass or item.exit_code == 0)
     )

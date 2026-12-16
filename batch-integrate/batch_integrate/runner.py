@@ -75,8 +75,15 @@ class MergeResult:
     cleaned: bool = True
 
 
+def _filtered_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    source = os.environ if env is None else env
+    filtered = {name: source[name] for name in SAFE_ENV if name in source}
+    filtered.setdefault("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    return filtered
+
+
 def _git(root: Path, *args: str, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    source = dict(os.environ) if env is None else {name: env[name] for name in SAFE_ENV if name in env}
+    source = _filtered_env(env)
     source["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(
         ["git", "-C", str(root), *GIT_CONFIG, *args],
@@ -92,27 +99,33 @@ def _tail(text: str) -> str:
     return trimmed if len(trimmed) <= MAX_OUTPUT_CHARS else trimmed[-MAX_OUTPUT_CHARS:]
 
 
-def _conflicts(worktree: Path) -> tuple[str, ...]:
-    proc = _git(worktree, "diff", "--name-only", "--diff-filter=U")
+def _conflicts(worktree: Path, env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    proc = _git(worktree, "diff", "--name-only", "--diff-filter=U", env=env)
     return tuple(sorted(line for line in proc.stdout.splitlines() if line.strip()))
 
 
-def _verify(branches: Sequence[str], preset: str, board: BoardManifest) -> Preset:
+def _verify(branches: Sequence[str], preset: str, board: BoardManifest, env: Mapping[str, str] | None = None) -> Preset:
     declared = board.presets.get(preset)
     if declared is None:
         raise ContractError("PRESET_UNKNOWN", f"{preset}: {sorted(board.presets)}")
     for branch in branches:
         if not branch:
             raise ContractError("BRANCH_UNKNOWN", "empty branch name")
-        probe = _git(board.repo_root, "rev-parse", "--verify", "--quiet", f"{branch}^{{commit}}")
+        probe = _git(board.repo_root, "rev-parse", "--verify", "--quiet", f"{branch}^{{commit}}", env=env)
         if probe.returncode != 0:
             raise ContractError("BRANCH_UNKNOWN", branch)
     return declared
 
 
+def _kill_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _run_preset(worktree: Path, preset: Preset, env: Mapping[str, str] | None) -> tuple[int, bool, str]:
-    source = dict(os.environ) if env is None else {name: env[name] for name in SAFE_ENV if name in env}
-    child = {name: source[name] for name in SAFE_ENV if name in source}
+    child = _filtered_env(env)
     child["HERMES_INTEGRATION"] = "1"
     cwd = worktree / preset.workdir if preset.workdir else worktree
     timeout = preset.timeout_seconds or DEFAULT_TIMEOUT_SECONDS
@@ -133,11 +146,11 @@ def _run_preset(worktree: Path, preset: Preset, env: Mapping[str, str] | None) -
         output, _ = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
-        os.killpg(proc.pid, signal.SIGTERM)
+        _kill_group(proc.pid, signal.SIGTERM)
         try:
             output, _ = proc.communicate(timeout=GRACE_SECONDS)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            _kill_group(proc.pid, signal.SIGKILL)
             output, _ = proc.communicate()
     exit_code = TIMEOUT_EXIT_CODE if timed_out else int(proc.returncode or 0)
     return exit_code, timed_out, _tail(output or "")
@@ -150,7 +163,7 @@ def _merge_and_verify(
     for branch in branches:
         proc = _git(worktree, "merge", "--no-ff", "--no-edit", "-m", f"Merge card branch {branch}", branch, env=env)
         if proc.returncode != 0:
-            conflicts = _conflicts(worktree)
+            conflicts = _conflicts(worktree, env=env)
             _git(worktree, "merge", "--abort", env=env)
             return MergeResult(
                 merged_head="",
@@ -163,7 +176,7 @@ def _merge_and_verify(
                 output=_tail(proc.stdout + proc.stderr),
             )
         merged.append(branch)
-    head = _git(worktree, "rev-parse", "HEAD").stdout.strip()
+    head = _git(worktree, "rev-parse", "HEAD", env=env).stdout.strip()
     exit_code, timed_out, output = _run_preset(worktree, preset, env)
     return MergeResult(
         merged_head=head,
@@ -175,8 +188,8 @@ def _merge_and_verify(
     )
 
 
-def _remove(parent: Path, worktree: Path, repo_root: Path) -> None:
-    _git(repo_root, "worktree", "remove", "--force", str(worktree))
+def _remove(parent: Path, worktree: Path, repo_root: Path, env: Mapping[str, str] | None = None) -> None:
+    _git(repo_root, "worktree", "remove", "--force", str(worktree), env=env)
     shutil.rmtree(parent, ignore_errors=True)
 
 
@@ -194,7 +207,7 @@ def integrate(
     names = tuple(str(branch) for branch in branches)
     if not names:
         raise ContractError("BRANCH_UNKNOWN", "no card branch given")
-    declared = _verify(names, preset, board)
+    declared = _verify(names, preset, board, env=env)
     if settings.tmp_worktree_root:
         Path(settings.tmp_worktree_root).expanduser().mkdir(parents=True, exist_ok=True)
     parent = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=settings.tmp_worktree_root or None))
@@ -206,5 +219,5 @@ def integrate(
         outcome = _merge_and_verify(worktree, names, declared, env)
     finally:
         if not keep:
-            _remove(parent, worktree, board.repo_root)
+            _remove(parent, worktree, board.repo_root, env=env)
     return replace(outcome, temp_dir=str(parent), cleaned=not keep and not parent.exists())
