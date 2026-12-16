@@ -1,0 +1,15 @@
+# role-guard fragment for the reviewer role.
+# Merge the `roles` mapping into <hermes_root>/role-guard.yaml.
+# A fragment only: scaffolding never writes a complete profile config, and it
+# leaves any file that already exists alone.
+roles:
+  reviewer:
+    profiles: ["reviewer"]
+    mode: readonly
+    allow_push: false
+    allowed_runners:
+      hermes-gate: ["verify", "collect", "review-run"]
+      worktree_gate: ["verify", "collect", "review-run"]
+      hermes: ["gate"]
+      verify-preset: ["*"]
+      review-run: ["*"]

@@ -1,6 +1,6 @@
 name: kanban-ops
 label: Kanban Ops & Workflows
-version: 0.2.0
+version: 0.3.0
 manifest_version: 2
 api_version: 1
 license: MIT
@@ -9,8 +9,12 @@ author: snailb
 description: >
   Read-only board statistics, a stalled-card observer, role profile scaffolding,
   and generic multi-agent kanban orchestration skills.
-  Disclosure: reads the board SQLite database read-only; `hermes flow init`
-  writes profile scaffolding and enables plugins in those profiles.
+  Disclosure: reads the board SQLite database read-only (`mode=ro` plus
+  `PRAGMA query_only=ON`) and writes a small dedupe state file under
+  `<hermes_root>/kanban-ops/`; `hermes flow init` writes role `SOUL.md` and
+  `role-guard.fragment.yaml` files under `<hermes_root>/.agents/` and a project
+  `AGENTS.md` when each file does not already exist. It never writes a profile
+  `config.yaml`, a `plugins/` directory, or to the board.
 kind: standalone
 requires_hermes: ">=0.23.6"
 tags: [kanban, observability, skills]
@@ -21,8 +25,8 @@ config_schema:
   auto_register_skills:
     type: bool
     default: true
-    description: "Register the bundled kanban orchestration, triage and review skills."
-  auto_register_blueprints:
+    description: "Register the bundled `observe-board` and `scaffold-profiles` skills."
+  auto_register_contract:
     type: bool
     default: true
-    description: "Register the gallery automation blueprint that calls the deterministic `hermes flow observe`."
+    description: "Register the bounded (<=4000 chars) verification contract system prompt section."
