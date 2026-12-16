@@ -80,7 +80,7 @@ def write_board(
         "presets": presets if presets is not None else {"verify": {"command": "true"}},
     }
     if pr_metadata is not None:
-        body["worktree"] = {"pr_metadata": pr_metadata}
+        body["integrate"] = {"pr_metadata": pr_metadata}
     path = board_dir / "orchestration.json"
     path.write_text(json.dumps(body), encoding="utf-8")
     return path

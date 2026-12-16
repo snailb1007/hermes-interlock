@@ -59,7 +59,7 @@ def test_presets_keep_command_workdir_and_timeout(tmp_path: Path) -> None:
     assert board.base_ref == "refs/heads/main"
 
 
-def test_pr_metadata_block_is_read_from_the_worktree_section(tmp_path: Path) -> None:
+def test_pr_metadata_block_is_read_from_the_integrate_section(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo")
     path = write_board(
         tmp_path / "home",
@@ -74,13 +74,34 @@ def test_pr_metadata_block_is_read_from_the_worktree_section(tmp_path: Path) -> 
     assert board.pr_metadata["title_max_length"] == 72
 
 
-def test_top_level_pr_metadata_is_accepted_as_an_alias(tmp_path: Path) -> None:
+def test_legacy_worktree_and_top_level_pr_metadata_fall_back_under_integrate(tmp_path: Path) -> None:
     repo = make_repo(tmp_path / "repo")
     path = write_board(tmp_path / "home", repo)
     raw = json.loads(path.read_text(encoding="utf-8"))
-    raw["pr_metadata"] = {"base_ref": "refs/heads/dev"}
+    raw["worktree"] = {"pr_metadata": {"base_ref": "refs/heads/legacy", "title_max_length": 80}}
+    raw["pr_metadata"] = {"base_ref": "refs/heads/top"}
+    raw["integrate"] = {"pr_metadata": {"base_ref": "refs/heads/dev"}}
     path.write_text(json.dumps(raw), encoding="utf-8")
 
     board = manifest.load(path)
 
     assert board.pr_metadata["base_ref"] == "refs/heads/dev"
+    assert board.pr_metadata["title_max_length"] == 80
+
+
+def test_booleans_are_rejected_for_schema_version_and_timeout_seconds(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    path = write_board(tmp_path / "home", repo)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+
+    raw_bool_version = dict(raw, schema_version=True)
+    path.write_text(json.dumps(raw_bool_version), encoding="utf-8")
+    with pytest.raises(ContractError) as bad_version:
+        manifest.load(path)
+    assert bad_version.value.code == "MANIFEST_UNSUPPORTED_VERSION"
+
+    raw_bool_timeout = dict(raw, presets={"verify": {"command": "true", "timeout_seconds": True}})
+    path.write_text(json.dumps(raw_bool_timeout), encoding="utf-8")
+    with pytest.raises(ContractError) as bad_timeout:
+        manifest.load(path)
+    assert bad_timeout.value.code == "MANIFEST_INVALID"

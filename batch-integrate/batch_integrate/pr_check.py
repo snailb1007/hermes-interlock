@@ -90,26 +90,34 @@ def satisfies(version: str, spec: str) -> bool:
 def _requires(text: str) -> tuple[tuple[str, str], ...]:
     entries: list[tuple[str, str]] = []
     in_block = False
-    current = ""
+    item: dict[str, str] = {}
+
+    def flush() -> None:
+        nonlocal item
+        if "id" in item and item["id"]:
+            entries.append((item["id"], item.get("version_range", "")))
+        item = {}
+
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         if raw[0] not in " \t":
+            flush()
             in_block = raw.split(":", 1)[0].strip() == "requires_plugins"
-            current = ""
             continue
         if not in_block:
             continue
         stripped = raw.strip()
         if stripped.startswith("- "):
+            flush()
             stripped = stripped[2:].strip()
-            current = ""
-        key, _, value = stripped.partition(":")
-        value = value.strip().strip("'\"")
-        if key.strip() == "id":
-            current = value
-        elif key.strip() == "version_range" and current:
-            entries.append((current, value))
+        key, sep, value = stripped.partition(":")
+        if not sep:
+            continue
+        field = key.strip()
+        if field in ("id", "version_range"):
+            item[field] = value.strip().strip("'\"")
+    flush()
     return tuple(entries)
 
 
@@ -138,7 +146,7 @@ def lint_body(body: str, *, required_sections: Sequence[str]) -> tuple[Violation
     missing = [
         Violation("BODY_MISSING_SECTION", f"missing H2 section: ## {name}")
         for name in required_sections
-        if f"## {name}" not in body
+        if re.search(rf"^##[ \t]+{re.escape(name)}[ \t]*$", body, re.MULTILINE) is None
     ]
     return tuple(missing)
 
@@ -169,7 +177,7 @@ def _scan(repo_root: Path, ref: str) -> tuple[dict[str, Module], list[Violation]
 
 
 def _changed_modules(repo_root: Path, base_ref: str, head: str, known: Sequence[str]) -> tuple[str, ...]:
-    changed = gitcmd.run(repo_root, "diff", "--name-only", f"{base_ref}..{head}")
+    changed = gitcmd.run(repo_root, "diff", "--name-only", f"{base_ref}...{head}")
     directories = {line.split("/", 1)[0] for line in changed.splitlines() if "/" in line}
     return tuple(sorted(name for name in directories if name in set(known)))
 

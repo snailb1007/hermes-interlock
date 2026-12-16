@@ -91,6 +91,39 @@ class Settings:
     evidence_key_file: str = ""
 
 
+def _as_bool(value: Any, *, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in {"1", "true", "yes", "on"}:
+            return True
+        if token in {"0", "false", "no", "off"}:
+            return False
+    return bool(value)
+
+
+def _as_int(value: Any, *, default: int) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_sections(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return DEFAULT_REQUIRED_SECTIONS
+    if isinstance(value, str):
+        return (value,) if value else ()
+    if isinstance(value, (list, tuple)):
+        return tuple(str(name) for name in value if name is not None and str(name))
+    return DEFAULT_REQUIRED_SECTIONS
+
+
 def load_settings(env: Mapping[str, str] | None = None, root: Path | None = None) -> Settings:
     """Shared host config over these defaults; the shared file is optional."""
     source = os.environ if env is None else env
@@ -99,14 +132,14 @@ def load_settings(env: Mapping[str, str] | None = None, root: Path | None = None
     def pick(key: str, default: Any) -> Any:
         return shared.get(key, default)
 
-    sections = pick("require_pr_body_sections", DEFAULT_REQUIRED_SECTIONS)
+    raw_label = pick("default_pr_label", DEFAULT_PR_LABEL)
     return Settings(
         state_dir=resolve_state_dir(source, shared),
         tmp_worktree_root=str(pick("tmp_worktree_root", "") or ""),
-        require_pr_body_sections=tuple(str(name) for name in sections),
-        title_max_length=int(pick("title_max_length", DEFAULT_TITLE_MAX_LENGTH)),
-        default_pr_label=str(pick("default_pr_label", DEFAULT_PR_LABEL)),
-        default_pr_draft=bool(pick("default_pr_draft", True)),
+        require_pr_body_sections=_as_sections(pick("require_pr_body_sections", DEFAULT_REQUIRED_SECTIONS)),
+        title_max_length=_as_int(pick("title_max_length", DEFAULT_TITLE_MAX_LENGTH), default=DEFAULT_TITLE_MAX_LENGTH),
+        default_pr_label="" if raw_label is None else str(raw_label),
+        default_pr_draft=_as_bool(pick("default_pr_draft", True), default=True),
         evidence_key_file=str(
             source.get("HERMES_GATE_EVIDENCE_KEY_FILE") or source.get("HERMES_REVIEW_EVIDENCE_KEY_FILE") or ""
         ),

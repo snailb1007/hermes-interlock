@@ -93,8 +93,9 @@ to still run the manifest lint.
 
 ## Board manifest block
 
-`pr_metadata` lives under `worktree` (a top-level `pr_metadata` block is accepted
-as an alias, and wins on conflicts):
+`pr_metadata` lives under `integrate` (`integrate.pr_metadata` passes
+`worktree-gate`'s v2 manifest schema; legacy `worktree.pr_metadata` and
+top-level `pr_metadata` blocks are still accepted as fallbacks):
 
 ```json
 {
@@ -103,7 +104,7 @@ as an alias, and wins on conflicts):
   "repo_root": "/path/to/repo",
   "base_ref": "refs/heads/dev",
   "presets": { "verify": { "command": "make check", "timeout_seconds": 900 } },
-  "worktree": {
+  "integrate": {
     "pr_metadata": {
       "base_ref": "refs/heads/dev",
       "labels": ["ai-bot"],
