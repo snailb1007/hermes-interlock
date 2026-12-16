@@ -13,9 +13,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-try:  # package import when loaded by the plugin loader
+try:
     from . import board_stats, observer, scaffold
-except ImportError:  # pragma: no cover - plain-module import (tests)
+except ImportError:  # pragma: no cover
     import board_stats
     import observer
     import scaffold
@@ -116,14 +116,14 @@ def _setting(ctx: Any, key: str) -> bool:
         return True
     try:
         return bool(get_config(key, True))
-    except Exception:  # pragma: no cover - rejected config path
+    except (RuntimeError, LookupError, ValueError, TypeError, OSError):  # pragma: no cover
         return True
 
 
 def verification_contract() -> str:
     """The static verification contract; bounded so a session prompt cannot bloat."""
     text = CONTRACT_FILE.read_text(encoding="utf-8").strip()
-    if len(text) > VERIFICATION_CONTRACT_MAX_CHARS:  # pragma: no cover - authoring guard
+    if len(text) > VERIFICATION_CONTRACT_MAX_CHARS:  # pragma: no cover
         raise ValueError(f"verification contract is {len(text)} chars; the limit is {VERIFICATION_CONTRACT_MAX_CHARS}")
     return text
 

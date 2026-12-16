@@ -9,9 +9,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-try:  # package import when loaded by the plugin loader
+try:
     from .paths import hermes_root as default_hermes_root
-except ImportError:  # pragma: no cover - plain-module import (tests)
+except ImportError:  # pragma: no cover
     from paths import hermes_root as default_hermes_root
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -73,10 +73,13 @@ def render_fragment(role: str) -> str:
 
 
 def _write_new(path: Path, text: str) -> bool:
-    if path.exists():
-        return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    try:
+        # security: O_EXCL prevents writing through a dangling symlink
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(text)
+    except FileExistsError:
+        return False
     return True
 
 

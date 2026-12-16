@@ -11,10 +11,10 @@ description: >
   and generic multi-agent kanban orchestration skills.
   Disclosure: reads the board SQLite database read-only (`mode=ro` plus
   `PRAGMA query_only=ON`) and writes a small dedupe state file under
-  `<hermes_root>/kanban-ops/`; `hermes flow init` writes role `SOUL.md` files
-  under `<hermes_root>/.agents/` and a project `AGENTS.md` when that file does
-  not already exist. It never writes a profile `config.yaml`, a `plugins/`
-  directory, or to the board.
+  `<hermes_root>/kanban-ops/`; `hermes flow init` writes role `SOUL.md` and
+  `role-guard.fragment.yaml` files under `<hermes_root>/.agents/` and a project
+  `AGENTS.md` when each file does not already exist. It never writes a profile
+  `config.yaml`, a `plugins/` directory, or to the board.
 kind: standalone
 requires_hermes: ">=0.23.6"
 tags: [kanban, observability, skills]

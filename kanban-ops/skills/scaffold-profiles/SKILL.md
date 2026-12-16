@@ -20,6 +20,7 @@ no agent-facing contract yet.
 | Path | Contents |
 | --- | --- |
 | `<hermes_root>/.agents/<role>/SOUL.md` | one generic role contract per role |
+| `<hermes_root>/.agents/<role>/role-guard.fragment.yaml` | per-role `roles.<role>` fragment to merge into `<hermes_root>/role-guard.yaml` |
 | `AGENTS.md` in the project root | the plan-first contract for that project |
 
 Nothing else. The scaffolding deliberately never writes a profile

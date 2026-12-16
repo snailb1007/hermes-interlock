@@ -6,9 +6,9 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
-try:  # package import when loaded by the plugin loader
+try:
     from .paths import board_db_path
-except ImportError:  # pragma: no cover - plain-module import (tests)
+except ImportError:  # pragma: no cover
     from paths import board_db_path
 
 TERMINAL_STATUSES = ("archived", "cancelled", "done", "failed")
@@ -17,9 +17,14 @@ NO_BOARD = "no board"
 
 def open_readonly(path: Path) -> sqlite3.Connection:
     """Open with ``mode=ro`` and ``query_only=ON``: a snapshot can never mutate the board."""
-    conn = sqlite3.connect(f"file:{Path(path)}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only=ON")
+    # security: as_uri() percent-encodes #, ?, and % so SQLite cannot drop ?mode=ro
+    conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+    except sqlite3.DatabaseError:
+        conn.close()
+        raise
     return conn
 
 
@@ -32,6 +37,7 @@ class BoardSnapshot:
     counts_by_status: tuple[tuple[str, int], ...] = ()
     counts_by_assignee: tuple[tuple[str, int], ...] = ()
     open_ids: tuple[str, ...] = ()
+    error: str = ""
 
 
 def has_tasks_table(conn: sqlite3.Connection) -> bool:
@@ -47,18 +53,19 @@ def collect(path: Path | str) -> BoardSnapshot:
     board = Path(path).expanduser()
     if not board.is_file():
         return _missing(board)
-    conn = open_readonly(board)
+    has_tasks = False
     try:
-        if not has_tasks_table(conn):
-            return _missing(board)
+        conn = open_readonly(board)
         try:
+            if not has_tasks_table(conn):
+                return _missing(board)
+            has_tasks = True
             return _snapshot(conn, board)
-        except sqlite3.DatabaseError:
-            # An older or foreign schema is reported, never raised: a snapshot
-            # reader must not be the thing that breaks a board inspection.
-            return _missing(board)
-    finally:
-        conn.close()
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as exc:
+        kind = "schema mismatch" if has_tasks else "unreadable board"
+        return BoardSnapshot(path=board, present=False, error=f"{kind}: {board} ({exc})")
 
 
 def _snapshot(conn: sqlite3.Connection, board: Path) -> BoardSnapshot:
@@ -97,6 +104,8 @@ def _count_block(title: str, pairs: tuple[tuple[str, int], ...]) -> list[str]:
 
 
 def render(snapshot: BoardSnapshot) -> str:
+    if snapshot.error:
+        return snapshot.error
     if not snapshot.present:
         return f"{NO_BOARD}: {snapshot.path} (nothing to report)"
     lines = [
@@ -110,5 +119,6 @@ def render(snapshot: BoardSnapshot) -> str:
 
 
 def report(db: str | None = None) -> tuple[str, int]:
-    """A missing or unreadable board is reported, never raised."""
-    return render(collect(board_db_path(db))), 0
+    """A missing board returns 0; corrupt or drifted schemas fail closed with 1."""
+    snapshot = collect(board_db_path(db))
+    return render(snapshot), (1 if snapshot.error else 0)

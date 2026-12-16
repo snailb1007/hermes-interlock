@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 import scaffold
+import yaml
 
 
 def tree(root: Path) -> dict[str, str]:
@@ -195,24 +196,59 @@ def test_emits_a_role_guard_fragment_per_role(roots):
     builder_fragment = hermes_root / ".agents" / "builder" / "role-guard.fragment.yaml"
     reviewer_fragment = hermes_root / ".agents" / "reviewer" / "role-guard.fragment.yaml"
     assert result.fragments == (builder_fragment, reviewer_fragment)
-    text = builder_fragment.read_text(encoding="utf-8")
-    assert "mode: rw" in text
-    assert "builder" in text
-    assert "allow_push: false" in text
-    assert "mode: readonly" in reviewer_fragment.read_text(encoding="utf-8")
+    builder_data = yaml.safe_load(builder_fragment.read_text(encoding="utf-8"))
+    reviewer_data = yaml.safe_load(reviewer_fragment.read_text(encoding="utf-8"))
+    assert builder_data["roles"]["builder"]["mode"] == "rw"
+    assert builder_data["roles"]["builder"]["profiles"] == ["builder"]
+    assert builder_data["roles"]["builder"]["allow_push"] is False
+    assert reviewer_data["roles"]["reviewer"]["mode"] == "readonly"
+    assert reviewer_data["roles"]["reviewer"]["allowed_runners"]
 
 
-def test_fragment_keys_are_real_role_guard_settings(roots):
+def test_fragment_keys_are_real_role_guard_settings_and_merge_cleanly(roots):
     hermes_root, project = roots
-    build(hermes_root, project, roles=("orchestrator", "scout"))
-    orchestrator = (hermes_root / ".agents" / "orchestrator" / "role-guard.fragment.yaml").read_text(encoding="utf-8")
-    scout = (hermes_root / ".agents" / "scout" / "role-guard.fragment.yaml").read_text(encoding="utf-8")
-    assert "mode: docs_only" in orchestrator
-    assert "orchestrator_write_globs" in orchestrator
-    assert "mode: readonly" in scout
-    for text in (orchestrator, scout):
-        assert "worker_profiles" in text
-        assert "role_overrides" in text
+    result = build(hermes_root, project, roles=scaffold.DEFAULT_ROLES)
+    merged_roles: dict = {}
+    allowed_keys = {
+        "profiles",
+        "mode",
+        "write_globs",
+        "scratch_only",
+        "allow_push",
+        "worktree_boundary",
+        "allowed_runners",
+    }
+    for fragment in result.fragments:
+        data = yaml.safe_load(fragment.read_text(encoding="utf-8"))
+        assert set(data) == {"roles"}
+        for role_name, spec in data["roles"].items():
+            assert set(spec) <= allowed_keys
+            merged_roles[role_name] = spec
+
+    assert set(merged_roles) == set(scaffold.DEFAULT_ROLES)
+    assert merged_roles["orchestrator"]["mode"] == "docs_only"
+    assert merged_roles["orchestrator"]["write_globs"] == [".planning/**"]
+    assert merged_roles["scout"]["mode"] == "rw"
+    assert merged_roles["scout"]["scratch_only"] is True
+    assert merged_roles["scout"]["worktree_boundary"] is False
+
+
+def test_dangling_symlink_is_never_written_through(roots, tmp_path):
+    hermes_root, project = roots
+    outside_soul = tmp_path / "outside_soul.md"
+    outside_contract = tmp_path / "outside_contract.md"
+
+    soul = hermes_root / ".agents" / "builder" / "SOUL.md"
+    soul.parent.mkdir(parents=True)
+    soul.symlink_to(outside_soul)
+    contract = project / "AGENTS.md"
+    contract.symlink_to(outside_contract)
+
+    result = build(hermes_root, project, roles=("builder",))
+    assert soul in result.skipped
+    assert contract in result.skipped
+    assert not outside_soul.exists()
+    assert not outside_contract.exists()
 
 
 def test_no_emitted_filename_is_a_forbidden_control_file(roots):

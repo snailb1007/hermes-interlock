@@ -32,8 +32,24 @@ def test_open_readonly_uses_mode_ro_uri(make_board, monkeypatch):
 
     monkeypatch.setattr(board_stats.sqlite3, "connect", spy)
     board_stats.open_readonly(path)
-    assert seen["database"] == f"file:{path}?mode=ro"
+    assert seen["database"] == f"{path.resolve().as_uri()}?mode=ro"
     assert seen["uri"] is True
+
+
+def test_open_readonly_handles_uri_special_characters_without_creating_files(tmp_path):
+    odd = tmp_path / "a#b?c%d"
+    odd.mkdir()
+    db = odd / "kanban.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE tasks(id TEXT PRIMARY KEY, status TEXT NOT NULL, assignee TEXT)")
+    conn.execute("INSERT INTO tasks VALUES ('t_1', 'running', 'builder')")
+    conn.commit()
+    conn.close()
+
+    text, code = board_stats.report(str(db))
+    assert code == 0
+    assert "tasks: 1 total, 1 open" in text
+    assert [p.name for p in tmp_path.iterdir()] == ["a#b?c%d"]
 
 
 def test_open_readonly_sets_query_only_and_refuses_writes(make_board):
@@ -70,7 +86,7 @@ def test_collect_tolerates_board_without_tasks_table(tmp_path):
     assert "no board" in board_stats.render(snapshot).lower()
 
 
-def test_collect_tolerates_an_older_board_schema(tmp_path):
+def test_schema_mismatch_fails_closed(tmp_path):
     path = tmp_path / "old.db"
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT NOT NULL)")
@@ -79,7 +95,31 @@ def test_collect_tolerates_an_older_board_schema(tmp_path):
     conn.close()
     snapshot = board_stats.collect(path)
     assert snapshot.present is False
-    assert "no board" in board_stats.render(snapshot).lower()
+    assert "schema mismatch" in snapshot.error.lower()
+    text, code = board_stats.report(str(path))
+    assert code == 1
+    assert "schema mismatch" in text.lower()
+
+
+def test_corrupt_board_is_reported_not_raised(tmp_path):
+    bad = tmp_path / "kanban.db"
+    bad.write_text("not a database", encoding="utf-8")
+    text, code = board_stats.report(str(bad))
+    assert code == 1
+    assert "unreadable board" in text.lower()
+
+
+def test_locked_board_is_reported_not_raised(make_board):
+    path = make_board([{"id": "t_1", "title": "one"}])
+    locker = sqlite3.connect(path, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        text, code = board_stats.report(str(path))
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+    assert code == 1
+    assert "unreadable board" in text.lower()
 
 
 def _block(text: str, header: str) -> list[str]:

@@ -22,10 +22,11 @@ Two hard rules govern everything here:
 | `hermes flow init [--roles …] [--hermes-root PATH] [--project PATH] [--base-branch NAME] [--verify-command CMD]` | scaffolds role contracts and a plan-first project contract |
 
 The board path resolves as `--db` > `HERMES_KANBAN_DB` > `<hermes_root>/kanban.db`.
-A missing board is never an error: `stats` and `observe` print a single `no board`
-line and exit 0. An unreadable board — no `tasks` table, or an older schema missing
-the heartbeat columns — is reported the same way instead of raising, because a
-snapshot reader must never be the thing that breaks a board inspection.
+A missing board (or an empty database without a `tasks` table) is never an
+error: `stats` and `observe` print a single `no board` line and exit 0. A
+corrupt/non-SQLite/locked board prints `unreadable board` and exits 1, and schema
+drift (a `tasks` table missing expected columns) prints `schema mismatch` and
+exits 1 — failing closed instead of going blind silently.
 
 ### Stall semantics
 
@@ -54,11 +55,12 @@ task plus a transition signature of `status|started_at|current_run_id`.
 | `AGENTS.md` in the project root | plan-first project contract: base branch, verify command, role table, handoff rules |
 
 Only the roles named by `--roles` are scaffolded; omitting the flag writes all
-four. Each role also gets `role-guard.fragment.yaml` in its directory — the
-role-guard keys that role needs (`worker_profiles`, `role_overrides` with
-`mode`/`allow_push`, and `orchestrator_write_globs` for the orchestrator). A
-fragment is merged into the host's shared role-guard config by the operator: it is
-never a complete profile config, and `config.yaml` is never written.
+four. Each role also gets `role-guard.fragment.yaml` in its directory — its
+`roles.<role>` entry (`profiles`, `mode`, `allow_push`, plus `write_globs` for
+`orchestrator`, `scratch_only` for `scout`, and `allowed_runners` for
+`reviewer`). Merging the `roles` mapping from each fragment into the host's
+shared `role-guard.yaml` keeps every role without overwriting earlier ones. A
+fragment is never a complete profile config, and `config.yaml` is never written.
 
 Every generated file is generic — no project name, board slug, profile name, or
 absolute home path.

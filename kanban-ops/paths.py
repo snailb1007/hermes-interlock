@@ -17,8 +17,9 @@ def hermes_root(env: Mapping[str, str] | None = None) -> Path:
     raw = source.get("HERMES_HOME") or str(Path.home() / ".hermes")
     path = Path(raw).expanduser()
     parts = path.parts
-    if "profiles" in parts:
-        path = Path(*parts[: parts.index("profiles")])
+    if len(parts) >= 2 and parts[-2] == "profiles":
+        # platform: only strip a trailing /profiles/<name>, not an ancestor named profiles
+        path = path.parent.parent
     return path
 
 

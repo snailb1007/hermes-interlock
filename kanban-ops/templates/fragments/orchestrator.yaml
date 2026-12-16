@@ -1,12 +1,11 @@
 # role-guard fragment for the orchestrator role.
-# Merge these keys into the host shared role-guard config.
+# Merge the `roles` mapping into <hermes_root>/role-guard.yaml.
 # A fragment only: scaffolding never writes a complete profile config, and it
 # leaves any file that already exists alone.
-worker_profiles:
-  - orchestrator
-orchestrator_write_globs:
-  - ".planning/**"
-role_overrides:
+roles:
   orchestrator:
+    profiles: ["orchestrator"]
     mode: docs_only
+    write_globs: [".planning/**"]
     allow_push: false
+    worktree_boundary: false

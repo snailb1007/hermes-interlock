@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-try:  # package import when loaded by the plugin loader
+try:
     from .board_stats import has_tasks_table, open_readonly
     from .paths import board_db_path, observer_state_path
-except ImportError:  # pragma: no cover - plain-module import (tests)
+except ImportError:  # pragma: no cover
     from board_stats import has_tasks_table, open_readonly
     from paths import board_db_path, observer_state_path
 
@@ -40,6 +41,7 @@ class ObserverRun:
     suppressed: tuple[str, ...] = ()
     cleared: tuple[str, ...] = ()
     state_written: bool = False
+    error: str = ""
 
 
 def signature(status: str, started_at: int | None, run_id: int | None) -> str:
@@ -66,7 +68,25 @@ def save_state(path: Path | str, stalls: dict[str, str]) -> bool:
     if target.is_file() and target.read_text(encoding="utf-8") == payload:
         return False
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(payload, encoding="utf-8")
+    with tempfile.NamedTemporaryFile(
+        "w",
+        encoding="utf-8",
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=target.parent,
+        delete=False,
+    ) as handle:
+        tmp_path = Path(handle.name)
+        try:
+            handle.write(payload)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    try:
+        tmp_path.replace(target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return True
 
 
@@ -110,27 +130,30 @@ def observe(
         return ObserverRun(
             board=board_path, state_path=state_path, board_present=False, suppressed=tuple(sorted(previous))
         )
-    conn = open_readonly(board_path)
+    has_tasks = False
     try:
-        if not has_tasks_table(conn):
-            return ObserverRun(
-                board=board_path,
-                state_path=state_path,
-                board_present=False,
-                suppressed=tuple(sorted(previous)),
-            )
+        conn = open_readonly(board_path)
         try:
+            if not has_tasks_table(conn):
+                return ObserverRun(
+                    board=board_path,
+                    state_path=state_path,
+                    board_present=False,
+                    suppressed=tuple(sorted(previous)),
+                )
+            has_tasks = True
             observations = collect_stalls(conn, clock, stall_seconds)
-        except sqlite3.DatabaseError:
-            # An older or foreign schema is reported, never raised.
-            return ObserverRun(
-                board=board_path,
-                state_path=state_path,
-                board_present=False,
-                suppressed=tuple(sorted(previous)),
-            )
-    finally:
-        conn.close()
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as exc:
+        kind = "schema mismatch" if has_tasks else "unreadable board"
+        return ObserverRun(
+            board=board_path,
+            state_path=state_path,
+            board_present=False,
+            suppressed=tuple(sorted(previous)),
+            error=f"{kind}: {board_path} ({exc})",
+        )
 
     current = {observation.task_id: observation.signature for observation in observations}
     emitted = tuple(item for item in observations if previous.get(item.task_id) != item.signature)
@@ -149,6 +172,8 @@ def observe(
 
 
 def render(run: ObserverRun) -> str:
+    if run.error:
+        return run.error
     if not run.board_present:
         return f"{NO_BOARD}: {run.board} (nothing to observe)"
     lines = [
@@ -172,6 +197,6 @@ def report(
     now: int | None = None,
     stall_seconds: int = DEFAULT_STALL_SECONDS,
 ) -> tuple[str, int]:
-    """A missing board is reported, never raised; nothing here can change a card."""
+    """A missing board returns 0; corrupt or drifted schemas fail closed with 1."""
     run = observe(board_db_path(db), observer_state_path(state), now=now, stall_seconds=stall_seconds)
-    return render(run), 0
+    return render(run), (1 if run.error else 0)
