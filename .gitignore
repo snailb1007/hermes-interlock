@@ -8,3 +8,5 @@ dist/
 build/
 .venv/
 .DS_Store
+.worktrees/
+.serena/
