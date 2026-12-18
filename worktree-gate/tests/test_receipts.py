@@ -353,9 +353,8 @@ def test_collect_handles_malformed_checks_and_non_ascii_keyid_without_crashing(t
 
     assert cli.main(["collect", "--json"]) == 1
     report = json.loads(capsys.readouterr().out)
-    assert [item["preset"] for item in report["verified"]] == ["unit"]
-    assert [item["checks"] for item in report["verified"]] == [[]]
-    assert [item["code"] for item in report["rejected"]] == ["EVIDENCE_FOREIGN_KEY"]
+    assert report["verified"] == []
+    assert sorted(item["code"] for item in report["rejected"]) == ["RECEIPT_INVALID", "RECEIPT_INVALID"]
 
 
 def test_read_receipt_and_write_receipt_reject_non_string_sig_and_traversal(tmp_path):
@@ -445,3 +444,16 @@ def test_review_run_checks_manifest_timed_out_failing_corrupt_require_and_newest
     blocked = json.loads(capsys.readouterr().out)
     assert blocked["decision"] == "blocked"
     assert [item["path"] for item in blocked["rejected"]] == [str(corrupt)]
+
+
+def test_check_receipt_rejects_non_hex_signature_and_keyid_as_receipt_invalid(tmp_path):
+    key = _key(tmp_path)
+    receipt = _v2(key)
+    with pytest.raises(ContractError) as signature:
+        evidence.check_receipt(receipt, "é" * 64, key)
+    assert signature.value.code == "RECEIPT_INVALID"
+    bad = _v2(key)
+    bad["builder"]["keyid"] = "sha256:é"
+    with pytest.raises(ContractError) as keyid:
+        evidence.check_receipt(bad, evidence.sign(key, bad), key)
+    assert keyid.value.code == "RECEIPT_INVALID"

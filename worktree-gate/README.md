@@ -21,7 +21,7 @@ removes nothing, moves nothing, and writes no receipt.
 | `migrate-presets` | convert a board's v1 presets (registry + string bodies) to v2 |
 | `approve-merge` | human-only TTY merge attestation over a review-run receipt |
 | `harvest-check` | check that the operator-approved merge is inside the target ref |
-| `reclaim` | retire a finished worktree without discarding unmerged state |
+| `reclaim` | retire a finished worktree without discarding unmerged or ignored state |
 | `allowlist` | **not implemented** — registered, raises `NOT_IMPLEMENTED`, exit 2 |
 
 ## Merge attestation & harvest: `approve-merge`, `harvest-check`
@@ -35,9 +35,12 @@ hermes gate harvest-check <task> [--board <slug>] [--repo <root>]
 
 `approve-merge` refuses inside an agent task (`HERMES_KANBAN_TASK` set) and
 without an interactive `/dev/tty`. It verifies a `review-run` receipt (signed
-`verification_signal == "review-run"`, matching board/task, exit code `0`, and
-no `HEAD_DRIFT`), prompts with a one-time nonce over `/dev/tty`, and atomically
-writes the attestation record to `<state_dir>/attestations/<board>/<task>.json`.
+`verification_signal == "review-run"`, matching board/task, exit code `0`, no
+`HEAD_DRIFT`, every current manifest preset listed in `checks`, and
+`resolvedDependencies.manifest` equal to the current manifest digest), prompts
+with the checks and manifest digest plus a one-time nonce over `/dev/tty`, and
+atomically writes the attestation record to
+`<state_dir>/attestations/<board>/<task>.json`.
 
 `harvest-check` answers one read-only question: is the commit named by that
 attestation an ancestor of the board's configured target ref (`manifest.base_ref`)?
@@ -64,8 +67,12 @@ attestation an ancestor of the board's configured target ref (`manifest.base_ref
 Honest, not flattering: the attestation record is unsigned JSON written after a
 human types a nonce on `/dev/tty`, so an agent that can write `state_dir` can
 forge one. It names *which* commit the human approved; it does not prove a human
-approved anything. What `harvest-check` guarantees is strictly whether that
-commit is inside the target ref, and it leaves the repository untouched.
+approved anything. The "agent cannot approve" guard is only `HERMES_KANBAN_TASK`
+being set and a terminal existing: an agent that runs with that variable unset
+and allocates a pty can still answer the nonce. Closing that needs OS-level
+separation (a separate UID, or a terminal the agent cannot open). What
+`harvest-check` guarantees is strictly whether that commit is inside the target
+ref, and it leaves the repository untouched.
 
 ## Shared state, not profile state
 
@@ -109,13 +116,6 @@ instead of blocking. With `enforce: true` it returns the documented
 preset and the exact `hermes gate verify …` / `review-run` command. An
 unreadable board, manifest, key or evidence directory degrades to a warning
 line, never a block; only a tampered receipt (`RECEIPT_INVALID`) fails closed.
-
-## `pre_verify` hook
-
-Registers an advisory `pre_verify` hook (shadow mode by default, `enforce: false`)
-that checks changed paths and `HEAD` against signed receipts. Unreadable boards,
-manifests, keys, or evidence directories degrade to a warning line; only a
-tampered receipt (`RECEIPT_INVALID`) fails closed.
 
 ## Compatibility
 

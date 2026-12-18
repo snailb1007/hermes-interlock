@@ -211,7 +211,7 @@ def test_open_pull_request_passes_head_strips_refs_heads_and_raises_on_gh_failur
         return SimpleNamespace(returncode=1, stdout="", stderr="not authenticated")
 
     with pytest.raises(ContractError) as exc:
-        pr_metadata.open_pull_request(meta, repo_root=repo, runner=fail_runner)
+        pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=fail_runner)
     assert exc.value.code == "GH_FAILED"
     assert "not authenticated" in exc.value.detail
 
@@ -219,5 +219,21 @@ def test_open_pull_request_passes_head_strips_refs_heads_and_raises_on_gh_failur
         raise FileNotFoundError("gh")
 
     with pytest.raises(ContractError) as missing:
-        pr_metadata.open_pull_request(meta, repo_root=repo, runner=missing_runner)
+        pr_metadata.open_pull_request(meta, head_ref="card/alpha", repo_root=repo, runner=missing_runner)
     assert missing.value.code == "GH_FAILED"
+
+
+def test_open_pull_request_refuses_without_a_head_branch_at_the_attested_commit(tmp_path: Path) -> None:
+    board, repo = _board_and_repo(tmp_path)
+    head = _head(repo)
+    meta = pr_metadata.build(board, head=head, branches=("card/alpha",), chain=(), settings=_settings(tmp_path))
+
+    def never_called(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        raise AssertionError("gh must not run without a verified head branch")
+
+    with pytest.raises(ContractError) as missing:
+        pr_metadata.open_pull_request(meta, repo_root=repo, runner=never_called)
+    assert missing.value.code == "HEAD_DRIFT"
+    with pytest.raises(ContractError) as wrong:
+        pr_metadata.open_pull_request(meta, head_ref="card/beta", repo_root=repo, runner=never_called)
+    assert wrong.value.code == "HEAD_DRIFT"

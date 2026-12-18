@@ -47,7 +47,6 @@ from .errors import ContractError
 from .manifest import BOARD_SLUG, PRESET_NAME, Preset
 from .worktrees import validate_task
 
-#: Names copied from the parent environment into a preset process.
 SAFE_ENV: tuple[str, ...] = (
     "PATH",
     "HOME",
@@ -251,8 +250,7 @@ def _supervise(
             else:
                 assert rc is not None
                 exit_code = int(rc)
-            # Drain any straggler holding stdout/stderr past exit within one shared grace window;
-            # orphans outside the pgid (e.g. setsid) are dropped when the window expires.
+            # platform: orphans outside the pgid (e.g. setsid) are dropped when the grace window expires
             if not killed and sel.get_map():
                 _drain_until(sel, max_capture_bytes, time.monotonic() + max(float(grace_seconds), 0.0))
             if sel.get_map():
@@ -311,13 +309,7 @@ def run_preset(
     max_capture_bytes: int = MAX_CAPTURE_BYTES,
     default_timeout_seconds: float = 0,
 ) -> Result:
-    """Run one preset behind the host-wide lock and return its captured result.
-
-    ``preset.lock_free`` skips only the per-preset guard; the host lock is
-    always taken. The preset's ``timeout_seconds`` wins; when it is 0 the host's
-    ``cmd_timeout_seconds`` (``default_timeout_seconds``) applies, and only a
-    zero there means no timeout.
-    """
+    """Run one preset behind the host-wide lock and return its captured result."""
     _validate_run_names(board, task, preset.name)
     state = Path(state_dir)
     options = {

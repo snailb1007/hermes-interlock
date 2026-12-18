@@ -22,8 +22,8 @@ def hermes_root(home: str | None = None) -> Path:
     raw = home or os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
     path = Path(raw).expanduser()
     parts = path.parts
-    if "profiles" in parts:
-        path = Path(*parts[: parts.index("profiles")])
+    if len(parts) >= 2 and parts[-2] == "profiles" and parts[-1] not in ("", ".", ".."):
+        path = path.parent.parent
     return path
 
 
@@ -55,7 +55,6 @@ class Settings:
     cmd_timeout_seconds: int = 900
     allow_repo_overlay: bool = False
     evidence_key_file: str = ""
-    require_signed_receipts: bool = True
     tty_approval_timeout_seconds: int = 120
     extra_safe_env: tuple[str, ...] = ()
     enforce: bool = False
@@ -109,7 +108,6 @@ def load_settings(env: Mapping[str, str] | None = None, root: Path | None = None
             or pick("evidence_key_file", "")
             or ""
         ),
-        require_signed_receipts=bool(pick("require_signed_receipts", True)),
         tty_approval_timeout_seconds=int(pick("tty_approval_timeout_seconds", 120)),
         extra_safe_env=tuple(pick("extra_safe_env", ()) or ()),
         enforce=truthy(pick("enforce", False)),

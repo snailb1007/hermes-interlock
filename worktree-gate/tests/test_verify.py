@@ -611,3 +611,28 @@ def test_verify_cli_propagates_nonzero_exit_extra_safe_env_and_cleanup_output(mo
     stored, signature = evidence.read_receipt(Path(summary["receipt"]))
     assert evidence.verify(evidence.validate_key(key_path), stored, signature)
     assert evidence.describe(stored)["exit_code"] == 7
+
+
+def test_verify_refuses_to_sign_when_the_tree_changes_during_the_run(monkeypatch, tmp_path, capsys):
+    home, state, repo, key = _setup_cli(monkeypatch, tmp_path, command="echo drift >> main.txt", preset="unit")
+    code = cli.main(["verify", "unit", "--board", "alpha", "--task", "t_drift"])
+    assert code == 2
+    assert "WORKTREE_DRIFT" in capsys.readouterr().err
+    assert list((state / "receipts").glob("*.json")) == []
+
+
+def test_pre_verify_command_quotes_a_repo_path_with_metacharacters(tmp_path):
+    from worktree_gate import preverify
+
+    repo = tmp_path / "repo; rm -rf x $(id)"
+    ctx = preverify.Context(
+        board="demo",
+        task="t1",
+        repo=repo,
+        commit="a" * 40,
+        required=("unit",),
+        root=tmp_path,
+        state_dir=tmp_path / "state",
+    )
+    command = preverify._verify_command(ctx, "unit")
+    assert shlex.quote(str(repo)) in command

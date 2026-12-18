@@ -449,4 +449,3 @@ def test_review_run_with_explicit_head_signs_that_commits_tree(tmp_path, monkeyp
     stored, _ = evidence.read_receipt(Path(decision["review_receipt"]))
     assert stored["resolvedDependencies"]["commit"] == first_head
     assert stored["resolvedDependencies"]["tree"] == first_tree
-

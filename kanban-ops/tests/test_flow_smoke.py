@@ -38,3 +38,12 @@ def test_observe_on_a_missing_board_exits_zero(tmp_path, capsys):
 
 def test_dispatch_without_a_handler_fails_closed():
     assert plugin.dispatch(argparse.Namespace()) == 2
+
+
+def test_stats_on_a_named_board_with_a_missing_db_exits_nonzero(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "demo")
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    code = plugin.main(["stats"])
+    assert code == 1
+    assert "board database missing" in capsys.readouterr().out.lower()

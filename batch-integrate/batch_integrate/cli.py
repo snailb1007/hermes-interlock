@@ -112,7 +112,7 @@ def _pr_metadata(args: argparse.Namespace) -> int:
     head = _resolve_head(board.repo_root, args.head)
     key: bytes | None = None
     try:
-        key = receipt_store.validate_key(receipt_store.key_path(settings))
+        key = receipt_store.validate_key(receipt_store.key_path(settings), forbidden_roots=(board.repo_root,))
     except ContractError:
         key = None
     directories = receipt_store.evidence_dirs(explicit=args.evidence_dir, settings=settings)

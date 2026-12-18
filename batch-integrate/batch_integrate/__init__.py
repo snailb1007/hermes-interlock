@@ -1,8 +1,8 @@
 """batch-integrate: merge card branches, derive PR metadata, lint the PR contract.
 
-The package is deliberately stdlib-only and never imports another module from
-this repository, so an installed ``batch-integrate`` plugin has exactly one
-dependency: ``git`` on ``PATH``.
+The package never imports another module from this repository, so the receipt
+shape is the contract. At runtime it needs ``git``, ``gh`` for ``--open-pr``,
+and PyYAML for the optional shared config file (as declared in plugin.yaml).
 """
 
 from __future__ import annotations

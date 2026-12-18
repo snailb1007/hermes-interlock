@@ -101,7 +101,7 @@ def _requires(text: str) -> tuple[tuple[str, str], ...]:
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
-        if raw[0] not in " \t":
+        if raw[0] not in " \t" and not raw.startswith("- "):
             flush()
             in_block = raw.split(":", 1)[0].strip() == "requires_plugins"
             continue

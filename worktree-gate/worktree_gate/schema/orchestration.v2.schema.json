@@ -36,7 +36,7 @@
     "branch_prefix": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?!/)(?!.*\\.\\.).+$"
+      "pattern": "^(?!/)(?!.*\\.\\.)(?=.*\\S).+$"
     },
     "integrate": {
       "description": "Free-form integration settings, passed through unchanged.",
@@ -61,7 +61,8 @@
       "properties": {
         "command": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "\\S"
         },
         "workdir": {
           "description": "Relative subdirectory the command runs in.",

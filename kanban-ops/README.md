@@ -21,9 +21,14 @@ Two hard rules govern everything here:
 | `hermes flow observe [--db PATH] [--state PATH] [--stall-seconds N]` | reports stalled cards, once per transition |
 | `hermes flow init [--roles …] [--hermes-root PATH] [--project PATH] [--base-branch NAME] [--verify-command CMD]` | scaffolds role contracts and a plan-first project contract |
 
-The board path resolves as `--db` > `HERMES_KANBAN_DB` > `<hermes_root>/kanban.db`.
-A missing board (or an empty database without a `tasks` table) is never an
-error: `stats` and `observe` print a single `no board` line and exit 0. A
+The board path resolves as `--db` > `HERMES_KANBAN_DB` >
+`<hermes_root>/kanban/boards/<HERMES_KANBAN_BOARD>/kanban.db` > `<hermes_root>/kanban.db`.
+A missing default board (or an empty database without a `tasks` table) is not an
+error: `stats` and `observe` print a single `no board` line and exit 0. When
+`HERMES_KANBAN_BOARD` names a board and its board-scoped DB is absent (and no
+`--db`/`HERMES_KANBAN_DB` override was given), they print
+`error: board database missing: <path>` and exit 1, so a cron observer fails
+loudly instead of staying silent. A
 corrupt/non-SQLite/locked board prints `unreadable board` and exits 1, and schema
 drift (a `tasks` table missing expected columns) prints `schema mismatch` and
 exits 1 — failing closed instead of going blind silently.

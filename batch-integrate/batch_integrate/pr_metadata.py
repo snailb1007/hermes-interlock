@@ -66,6 +66,18 @@ def open_pull_request(
     import subprocess
     import tempfile
 
+    if not head_ref or not head_ref.strip():
+        raise ContractError("HEAD_DRIFT", "open a PR needs --head-branch naming the branch pushed for this commit")
+    ref = head_ref.strip().removeprefix("refs/heads/")
+    root = repo_root or Path.cwd()
+    proc = gitcmd.run(root, "rev-parse", "--verify", f"refs/heads/{ref}^{{commit}}")
+    resolved = proc.strip()
+    if resolved != meta.commit:
+        raise ContractError(
+            "HEAD_DRIFT",
+            f"branch {ref} is at {resolved or '<absent>'}, but the PR metadata attests {meta.commit}; "
+            "push the reviewed commit first",
+        )
     command = runner if runner is not None else subprocess.run
     base = meta.base_ref.removeprefix("refs/heads/")
     handle = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8")
@@ -73,8 +85,7 @@ def open_pull_request(
         handle.write(meta.body)
         handle.close()
         arguments = ["gh", "pr", "create", "--title", meta.title, "--base", base, "--body-file", handle.name]
-        if head_ref:
-            arguments.extend(["--head", head_ref])
+        arguments.extend(["--head", ref])
         for label in meta.labels:
             arguments.extend(["--label", label])
         if draft:

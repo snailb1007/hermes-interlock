@@ -8,6 +8,7 @@ evidence it cites are shared by every profile on the host, exactly like the
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ BOARDS_SUBDIR = ("kanban", "boards")
 DEFAULT_REQUIRED_SECTIONS = ("Summary", "Evidence", "Merge Danger")
 DEFAULT_TITLE_MAX_LENGTH = 100
 DEFAULT_PR_LABEL = "ai-bot"
+BOARD_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
 
 def hermes_root(home: str | None = None) -> Path:
@@ -28,8 +30,8 @@ def hermes_root(home: str | None = None) -> Path:
     raw = home or os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
     path = Path(raw).expanduser()
     parts = path.parts
-    if "profiles" in parts:
-        path = Path(*parts[: parts.index("profiles")])
+    if len(parts) >= 2 and parts[-2] == "profiles" and parts[-1] not in ("", ".", ".."):
+        path = path.parent.parent
     return path
 
 
@@ -63,6 +65,8 @@ def resolve_board(arg_board: str | None, env: Mapping[str, str] | None = None) -
     board = (arg_board or source.get("HERMES_KANBAN_BOARD") or "").strip()
     if not board:
         raise ContractError("MANIFEST_MISSING", "no board: pass --board or set HERMES_KANBAN_BOARD")
+    if not BOARD_SLUG.match(board):
+        raise ContractError("MANIFEST_INVALID", f"board_slug {board!r}")
     return board
 
 

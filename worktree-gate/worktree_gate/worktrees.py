@@ -9,8 +9,12 @@ carries commits beyond the base ref.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import os
 import shutil
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +30,7 @@ class Layout:
     worktree_dir: str = ".worktrees"
     branch_prefix: str = "wt/"
     base_ref: str = "HEAD"
+    lock_dir: Path | None = None
 
     def path_for(self, task: str) -> Path:
         return (self.repo_root / self.worktree_dir).resolve() / task
@@ -119,6 +124,22 @@ def _worktree_entries(repo: Path) -> dict[Path, str]:
     return entries
 
 
+@contextlib.contextmanager
+def _task_lock(layout: Layout, task: str) -> Iterator[None]:
+    """Serialise prepare/heal for one task so a loser never cleans up the winner's worktree."""
+    directory = layout.lock_dir or (_common_git_dir(layout.repo_root) / "interlock-locks")
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / f"task-{task}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _prune(repo: Path) -> None:
     proc = _git(repo, "worktree", "prune")
     if proc.returncode != 0:
@@ -145,8 +166,9 @@ def _ahead_count(repo: Path, base: str, rev: str) -> int:
     return int(proc.stdout.strip() or 0)
 
 
-def _is_dirty(repo: Path) -> bool:
-    proc = _git(repo, "status", "--porcelain")
+def _is_dirty(repo: Path, *, ignored: bool = False) -> bool:
+    args = ["status", "--porcelain"] + (["--ignored"] if ignored else [])
+    proc = _git(repo, *args)
     if proc.returncode != 0:
         raise _fail("WORKTREE_INTERRUPTED", f"git status in {repo}", proc)
     return bool(proc.stdout.strip())
@@ -269,13 +291,14 @@ def prepare(task: str, layout: Layout) -> Outcome:
     path = layout.path_for(task)
     branch = layout.branch_for(task)
     _ensure_repo(layout)
-    entry = _worktree_entries(layout.repo_root).get(path)
-    if path.exists() or path.is_symlink():
-        if entry is None:
-            raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and is not a registered worktree")
-        _require_registered_checkout(path, entry, branch)
-        return Outcome(path, branch, "unchanged")
-    return _materialize_missing(layout, path, branch)
+    with _task_lock(layout, task):
+        entry = _worktree_entries(layout.repo_root).get(path)
+        if path.exists() or path.is_symlink():
+            if entry is None:
+                raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and is not a registered worktree")
+            _require_registered_checkout(path, entry, branch)
+            return Outcome(path, branch, "unchanged")
+        return _materialize_missing(layout, path, branch)
 
 
 def heal(task: str, layout: Layout) -> Outcome:
@@ -284,22 +307,23 @@ def heal(task: str, layout: Layout) -> Outcome:
     path = layout.path_for(task)
     branch = layout.branch_for(task)
     _ensure_repo(layout)
-    entry = _worktree_entries(layout.repo_root).get(path)
-    if path.exists() or path.is_symlink():
-        if entry is None:
-            admin_dir = _unregistered_admin_dir(layout.repo_root, path)
-            if admin_dir is None:
-                raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and is not a registered worktree")
-            ref, head_sha = _worktree_head(admin_dir)
-            if ref != _branch_ref(branch):
-                raise ContractError("WORKTREE_INTERRUPTED", f"{path} is on {_describe(ref)}, expected {branch}")
-            _reject_if_diverged(layout, head_sha, str(path))
-            proc = _git(layout.repo_root, "worktree", "repair", str(path))
-            entry = _worktree_entries(layout.repo_root).get(path)
-            if proc.returncode != 0 or entry != _branch_ref(branch):
-                raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and could not be re-registered")
-        else:
-            _require_registered_checkout(path, entry, branch)
-            _reject_if_diverged(layout, _branch_ref(branch), str(path))
-        return Outcome(path, branch, "dirty" if _is_dirty(path) else "healthy")
-    return _materialize_missing(layout, path, branch, refuse_diverged=True)
+    with _task_lock(layout, task):
+        entry = _worktree_entries(layout.repo_root).get(path)
+        if path.exists() or path.is_symlink():
+            if entry is None:
+                admin_dir = _unregistered_admin_dir(layout.repo_root, path)
+                if admin_dir is None:
+                    raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and is not a registered worktree")
+                ref, head_sha = _worktree_head(admin_dir)
+                if ref != _branch_ref(branch):
+                    raise ContractError("WORKTREE_INTERRUPTED", f"{path} is on {_describe(ref)}, expected {branch}")
+                _reject_if_diverged(layout, head_sha, str(path))
+                proc = _git(layout.repo_root, "worktree", "repair", str(path))
+                entry = _worktree_entries(layout.repo_root).get(path)
+                if proc.returncode != 0 or entry != _branch_ref(branch):
+                    raise ContractError("WORKTREE_INTERRUPTED", f"{path} exists and could not be re-registered")
+            else:
+                _require_registered_checkout(path, entry, branch)
+                _reject_if_diverged(layout, _branch_ref(branch), str(path))
+            return Outcome(path, branch, "dirty" if _is_dirty(path) else "healthy")
+        return _materialize_missing(layout, path, branch, refuse_diverged=True)

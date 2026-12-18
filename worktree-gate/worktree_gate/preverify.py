@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -64,6 +65,7 @@ from typing import Any
 
 from . import config, evidence, manifest
 from .errors import ContractError
+from .worktrees import validate_task
 
 LOGGER = logging.getLogger("worktree_gate.preverify")
 
@@ -289,13 +291,17 @@ def _continue_message(context: Context, missing: Sequence[str], stale: Mapping[s
     return (
         f"worktree-gate: {changed} path(s) changed and {context.board}/{context.task} at "
         f"{context.commit[:12]} has {', '.join(parts)}. Run `{commands}` and then "
-        f"`hermes gate review-run --board {context.board} --task {context.task} --repo {context.repo}`, "
+        f"`hermes gate review-run --board {shlex.quote(context.board)} --task {shlex.quote(context.task)} "
+        f"--repo {shlex.quote(str(context.repo))}`, "
         "or `hermes gate collect` to see the receipts this host already holds."
     )
 
 
 def _verify_command(context: Context, preset: str) -> str:
-    return f"hermes gate verify {preset} --board {context.board} --task {context.task} --repo {context.repo}"
+    return (
+        f"hermes gate verify {shlex.quote(preset)} --board {shlex.quote(context.board)} "
+        f"--task {shlex.quote(context.task)} --repo {shlex.quote(str(context.repo))}"
+    )
 
 
 def _context(env: Mapping[str, str] | None = None) -> Context:
@@ -305,14 +311,22 @@ def _context(env: Mapping[str, str] | None = None) -> Context:
     board = str(source.get("HERMES_KANBAN_BOARD") or "").strip()
     if not board:
         raise _Unavailable("no board: HERMES_KANBAN_BOARD is unset")
+    if not manifest.BOARD_SLUG.match(board):
+        raise _Unavailable(f"board slug {board!r} is not a valid board name")
     task = str(source.get("HERMES_KANBAN_TASK") or "").strip()
     if not task:
         raise _Unavailable("no task: HERMES_KANBAN_TASK is unset")
+    try:
+        validate_task(task)
+    except ContractError as exc:
+        raise _Unavailable(f"task id {task!r} is not valid") from exc
     board_path = root.joinpath(*BOARD_SUBDIR, board)
     try:
         loaded = manifest.load_manifest(board_path / MANIFEST_NAME)
     except ContractError as exc:
         raise _Unavailable(f"{board_path / MANIFEST_NAME}: {exc}") from exc
+    if loaded.board_slug != board:
+        raise _Unavailable(f"{board_path / MANIFEST_NAME}: board_slug {loaded.board_slug!r} does not match {board!r}")
     workspace = _task_workspace(board_path / TASK_DB_NAME, task)
     from_env = str(source.get("HERMES_KANBAN_WORKSPACE") or "").strip()
     if workspace:

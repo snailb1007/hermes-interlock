@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -35,6 +36,15 @@ LEGACY_FLAG = "--allow-v1-receipt"
 RECEIPT_KEY_NAME = "receipt.key"
 KEY_MIN_BYTES = 32
 PROFILE_EVIDENCE_SUBDIR = "evidence"
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_KEYID = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _hex_signature(signature: Any) -> str:
+    if not isinstance(signature, str):
+        return ""
+    candidate = signature.strip().lower()
+    return candidate if candidate.isascii() and _HEX64.fullmatch(candidate) else ""
 
 
 @dataclass(frozen=True)
@@ -62,13 +72,20 @@ def canonical(payload: Mapping[str, Any]) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def validate_key(path: str | Path) -> bytes:
+def validate_key(path: str | Path, *, forbidden_roots: tuple[Path, ...] = ()) -> bytes:
     """Read the host-shared key, refusing anything another process could have planted."""
     candidate = Path(path).expanduser()
     if not candidate.is_absolute():
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", "key path must be absolute")
     if candidate.is_symlink() or not candidate.is_file():
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", "key must be a regular file, not a symlink")
+    resolved = candidate.resolve()
+    for root in forbidden_roots:
+        try:
+            resolved.relative_to(Path(root).resolve())
+        except ValueError:
+            continue
+        raise ContractError("RECEIPT_KEY_UNAVAILABLE", f"key must live outside {root}")
     if stat.S_IMODE(candidate.stat().st_mode) & 0o077:
         raise ContractError("RECEIPT_KEY_UNAVAILABLE", "key must be mode 0600")
     key = candidate.read_bytes()
@@ -196,10 +213,15 @@ def read(path: str | Path, *, key: bytes | None = None, allow_legacy: bool = Fal
             return replace(found, error="RECEIPT_INVALID")
         if not all(value for value in (found.board, found.task, found.preset, found.commit)) or not found.keyid:
             return replace(found, error="RECEIPT_INVALID")
-        if not hmac.compare_digest(found.keyid, keyid(key)):
+        if not found.keyid.isascii() or not _KEYID.fullmatch(found.keyid):
+            return replace(found, error="RECEIPT_INVALID")
+        if not hmac.compare_digest(found.keyid.encode("ascii"), keyid(key).encode("ascii")):
             return replace(found, error="EVIDENCE_FOREIGN_KEY")
+    candidate = _hex_signature(signature)
+    if not candidate:
+        return replace(found, error="RECEIPT_INVALID")
     expected = hmac.new(key, canonical(receipt), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, signature.strip().lower()):
+    if not hmac.compare_digest(expected.encode("ascii"), candidate.encode("ascii")):
         return replace(found, error="RECEIPT_INVALID")
     return replace(found, verified=True, error="")
 

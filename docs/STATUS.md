@@ -1,24 +1,26 @@
 # Implementation status
 
-Verified state of `wt/t_bc52f7f7`, the integration branch that merges M1–M4 over
-`chore/dev-setup` @ `f30f5be`. Re-run the commands below instead of trusting
-these tables — they are a snapshot, not a contract.
+Verified state of branch `m4-kanban-ops` (PR #18 into `dev`), which carries
+M1–M4. Re-run the commands below instead of trusting these tables — they are a
+snapshot, not a contract.
 
 Verification snapshot: `make check` green (ruff check clean, `ruff format --check`
-86 files, 323 tests), `make validate` green for all four modules. Local runtime:
-Python 3.14.4, ruff 0.17.0. CI targets 3.11 and 3.13 on `ubuntu-latest` and
-`macos-latest`; it has never run, because there is no git remote yet (M5).
+91 files, 436 tests), `make validate` green for all four modules on the
+pre-merge tree. CI targets 3.11 and 3.13 on `ubuntu-latest` and `macos-latest`;
+no green CI run has been observed on PR #18 yet (the workflow needs a pushed,
+conflict-free head).
 
 ## Module matrix
 
 | Module | Hook | CLI surface | Tests |
 | --- | --- | --- | --- |
-| `role-guard` | `pre_tool_call` | none | 66 |
-| `worktree-gate` | `pre_verify` (advisory) | `hermes gate …` — 12 of 13 commands real | 155 |
-| `batch-integrate` | none | `hermes integrate run\|pr-metadata\|pr-check` | 43 |
-| `kanban-ops` | none | `hermes flow stats\|observe\|init` | 59 |
+| `role-guard` | `pre_tool_call` | none | 81 |
+| `worktree-gate` | `pre_verify` (advisory) | `hermes gate …` — 12 of 13 commands real | 225 |
+| `batch-integrate` | none | `hermes integrate run\|pr-metadata\|pr-check` | 53 |
+| `kanban-ops` | none | `hermes flow stats\|observe\|init` | 70 |
 
-Total: 323 tests.
+Per-module total: 429 tests; the repo-root run collects 436 (includes shared
+contract tests).
 
 ## `role-guard` — implemented (M1 done)
 
@@ -74,7 +76,8 @@ cleanup so sources are untouched). `pr_metadata.py` derives a conventional title
 and a factual body, cites only self-verified v2 receipts matched on commit, and
 labels the pre-receipt fallback; `gh pr create` runs only behind `--open-pr`.
 `pr_check.py` lints the PR contract and re-checks the target branch's manifests
-(`MANIFEST_STALE`). Stdlib only.
+(`MANIFEST_STALE`). Pure Python package with no cross-module imports; runtime
+needs `git`, `gh` for `--open-pr`, and PyYAML for the optional shared config.
 
 ## `kanban-ops` — implemented (M4 done)
 
@@ -98,10 +101,9 @@ command in this repository flips a card's state.
 | Gap | State |
 | --- | --- |
 | `hermes gate allowlist` | registered but raises `NOT_IMPLEMENTED`; open card, not part of M1–M4 |
-| `harvest-check` default attestation path | `approve-merge` prints its record and persists nothing, so `<state_dir>/attestations/<board>/<task>.json` is written by no command yet; pass `--attestation <captured record>` |
 | Verify preset for this repository | none registered in `<hermes_root>/bin/verify-presets.conf`; `make check` / `make validate` are the gate here |
-| `fcntl.flock` on CI | unverified — the workflow exists but has never run (no remote) |
-| Release: remote, tags, catalog entry with 40-hex `sha` | none (M5) |
+| `fcntl.flock` on CI | unverified — the workflow exists but no green run has been observed on PR #18 |
+| Release: tags, catalog entry with 40-hex `sha` | none (M5) |
 
 ## How to re-verify
 

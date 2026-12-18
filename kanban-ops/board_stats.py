@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 try:
-    from .paths import board_db_path
+    from .paths import board_db_path, named_board_missing
 except ImportError:  # pragma: no cover
-    from paths import board_db_path
+    from paths import board_db_path, named_board_missing
 
 TERMINAL_STATUSES = ("archived", "cancelled", "done", "failed")
 NO_BOARD = "no board"
@@ -119,6 +119,12 @@ def render(snapshot: BoardSnapshot) -> str:
 
 
 def report(db: str | None = None) -> tuple[str, int]:
-    """A missing board returns 0; corrupt or drifted schemas fail closed with 1."""
-    snapshot = collect(board_db_path(db))
+    """A missing default board returns 0; a named missing board or bad schema returns 1."""
+    try:
+        path = board_db_path(db)
+    except ValueError as exc:
+        return f"error: {exc}", 1
+    if named_board_missing(db):
+        return f"error: board database missing: {path}", 1
+    snapshot = collect(path)
     return render(snapshot), (1 if snapshot.error else 0)

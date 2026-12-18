@@ -45,8 +45,8 @@ GRACE_SECONDS = 5.0
 MAX_OUTPUT_CHARS = 4000
 TEMP_PREFIX = "hermes-integrate-"
 
-# platform: merge commits get a fixed identity and no repo hook, so the same
-# branches merge identically on every host and inside the temporary worktree.
+# platform: merge commits get a fixed identity and no repo hook; the committer
+# date still varies, so merged_head differs per run.
 GIT_CONFIG = (
     "-c",
     "user.name=hermes-integrate",

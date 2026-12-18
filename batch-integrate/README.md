@@ -4,10 +4,11 @@ Merges card branches in an ephemeral worktree, gates the result with a board
 preset, derives conventional PR metadata from the commits plus `worktree-gate`
 receipts, and lints the PR contract before a push or a review.
 
-Stdlib-only (Python 3.11+), no runtime dependency, and it never imports another
-module from this repository: the receipt shape is the contract, not a Python
-import. Nothing is pushed, no real branch is merged, and no board database is
-written.
+Python 3.11+; it never imports another module from this repository: the receipt
+shape is the contract, not a Python import. At runtime it needs `git`, `gh` for
+`pr-metadata --open-pr`, and PyYAML for the optional shared config (declared in
+`plugin.yaml`, same as `worktree-gate`). Nothing is pushed, no real branch is
+merged, and no board database is written.
 
 ## Commands
 

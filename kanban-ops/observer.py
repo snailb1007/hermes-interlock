@@ -11,10 +11,10 @@ from pathlib import Path
 
 try:
     from .board_stats import has_tasks_table, open_readonly
-    from .paths import board_db_path, observer_state_path
+    from .paths import board_db_path, named_board_missing, observer_state_path
 except ImportError:  # pragma: no cover
     from board_stats import has_tasks_table, open_readonly
-    from paths import board_db_path, observer_state_path
+    from paths import board_db_path, named_board_missing, observer_state_path
 
 STALL_STATUSES = ("running",)
 DEFAULT_STALL_SECONDS = 900
@@ -197,6 +197,12 @@ def report(
     now: int | None = None,
     stall_seconds: int = DEFAULT_STALL_SECONDS,
 ) -> tuple[str, int]:
-    """A missing board returns 0; corrupt or drifted schemas fail closed with 1."""
-    run = observe(board_db_path(db), observer_state_path(state), now=now, stall_seconds=stall_seconds)
+    """A missing default board returns 0; a named missing board or bad schema returns 1."""
+    try:
+        path = board_db_path(db)
+    except ValueError as exc:
+        return f"error: {exc}", 1
+    if named_board_missing(db):
+        return f"error: board database missing: {path}", 1
+    run = observe(path, observer_state_path(state), now=now, stall_seconds=stall_seconds)
     return render(run), (1 if run.error else 0)

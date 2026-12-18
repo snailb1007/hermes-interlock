@@ -193,3 +193,10 @@ def test_manifest_lint_ignores_modules_changed_only_on_target_branch(tmp_path: P
     violations = pr_check.lint_manifests(repo, base_ref="refs/heads/main", head=head)
 
     assert violations == ()
+
+
+def test_top_level_requires_item_is_still_read_for_its_version_range() -> None:
+    text = 'name: kanban-ops\nversion: 0.4.0\nrequires_plugins:\n- id: worktree-gate\n  version_range: ">=0.3.0,<1.0"\n'
+    module = pr_check.parse_manifest("kanban-ops", text)
+    assert module is not None
+    assert module.requires == (("worktree-gate", ">=0.3.0,<1.0"),)

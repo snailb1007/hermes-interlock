@@ -93,9 +93,12 @@ def test_prepare_without_manifest_uses_python_defaults(hermes_home: Path, repo: 
     assert git(path, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "wt/t_default"
 
 
-def test_prepare_with_board_but_no_manifest_still_materializes(hermes_home: Path, repo: Path) -> None:
-    assert cli.main(["prepare", "t_empty", "--board", "demo", "--repo", str(repo)]) == 0
-    assert worktree_path(repo, "t_empty").is_dir()
+def test_prepare_with_board_but_no_manifest_fails_closed(
+    hermes_home: Path, repo: Path, capsys: pytest.CaptureFixture
+) -> None:
+    assert cli.main(["prepare", "t_empty", "--board", "demo", "--repo", str(repo)]) == 2
+    assert "MANIFEST_MISSING" in capsys.readouterr().err
+    assert not worktree_path(repo, "t_empty").exists()
 
 
 def test_prepare_failure_leaves_no_partial_worktree(

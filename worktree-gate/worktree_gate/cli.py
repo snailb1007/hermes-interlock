@@ -57,8 +57,10 @@ import json
 import os
 import secrets
 import select
+import stat
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 from collections.abc import Mapping, Sequence
@@ -100,12 +102,19 @@ def manifest_path(board: str, root: Path | None = None) -> Path:
 
 
 def load_board(board: str, settings: config.Settings | None = None, root: Path | None = None) -> manifest.Manifest:
+    if not manifest.BOARD_SLUG.match(board):
+        raise ContractError("MANIFEST_INVALID", f"board_slug {board!r}")
     path = manifest_path(board, root)
-    overlay = None
+    loaded = manifest.load_manifest(path)
+    if loaded.board_slug != board:
+        raise ContractError(
+            "MANIFEST_INVALID", f"{path}: board_slug {loaded.board_slug!r} does not match board {board!r}"
+        )
     if settings is not None and settings.allow_repo_overlay:
-        raw = manifest.load_json(path)
-        overlay = manifest.load_overlay(Path(str(raw["repo_root"])), str(raw["base_ref"]), board)
-    return manifest.load_manifest(path, overlay=overlay)
+        overlay = manifest.load_overlay(loaded.repo_root, loaded.base_ref, board)
+        if overlay is not None:
+            loaded = manifest.load_manifest(path, overlay=overlay)
+    return loaded
 
 
 def _not_implemented(name: str) -> int:
@@ -224,16 +233,42 @@ def read_preset_registry(path: Path) -> list[tuple[str, str]]:
     return entries
 
 
-def write_manifest_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
-    """Write a manifest only after the exact bytes have passed manifest validation."""
-    tmp = path.with_name(f"{path.name}.migrating")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+def _stage_manifest(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Write one unique temp file with the target's mode, fsync it, and validate the exact bytes."""
+    data = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(name)
     try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         manifest.load_manifest(tmp)
-    except ContractError:
+    except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    os.replace(tmp, path)
+    return tmp
+
+
+def write_manifest_atomic(path: Path, payload: Mapping[str, Any]) -> Path:
+    """Write a manifest only after the exact bytes have passed manifest validation."""
+    tmp = _stage_manifest(path, payload)
+    try:
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    try:
+        fd = os.open(path.parent, os.O_RDONLY)
+    except OSError:  # pragma: no cover - platform without dir fsync
+        return path
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
     return path
 
 
@@ -273,8 +308,11 @@ def migrate_board_presets(path: Path, registry: Path | None, *, dry_run: bool) -
     payload["presets"] = migrated
     if version != 2:
         payload["schema_version"] = 2
+    changed = bool(changes) or version != 2
+    if changed and dry_run:
+        _stage_manifest(path, payload).unlink(missing_ok=True)
     written = False
-    if (changes or version != 2) and not dry_run:
+    if changed and not dry_run:
         write_manifest_atomic(path, payload)
         written = True
     return {
@@ -344,8 +382,11 @@ def plan_reclaim(layout: worktrees.Layout, task: str, entries: Mapping[Path, str
             "WORKTREE_INTERRUPTED",
             f"{path} is on {entries[path] or 'a detached HEAD'}, expected {branch_ref}",
         )
-    if worktrees._is_dirty(path):
-        raise ContractError("WORKTREE_DIRTY", f"{path} has uncommitted changes; commit or discard them first")
+    if worktrees._is_dirty(path, ignored=True):
+        raise ContractError(
+            "WORKTREE_DIRTY",
+            f"{path} has uncommitted or ignored files; reclaim would delete them, so commit, discard or clean first",
+        )
     ahead = worktrees._ahead_count(layout.repo_root, base, branch_ref)
     if ahead:
         plural = "commit" if ahead == 1 else "commits"
@@ -360,6 +401,7 @@ def plan_reclaim(layout: worktrees.Layout, task: str, entries: Mapping[Path, str
 def cmd_reclaim(args: argparse.Namespace) -> int:
     layout, source = _layout(args)
     worktrees._ensure_repo(layout)
+    worktrees._prune(layout.repo_root)
     entries = worktrees._worktree_entries(layout.repo_root)
     base = worktrees._resolve_base(layout)
     task = (getattr(args, "task", "") or "").strip() or None
@@ -416,10 +458,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"evidence_key      {key} (usable)")
     except ContractError as exc:
         print(f"evidence_key      {key} ({exc})")
-    board = args.board or os.environ.get("HERMES_KANBAN_BOARD")
+    board = (args.board or os.environ.get("HERMES_KANBAN_BOARD") or "").strip()
     if board:
         try:
-            loaded = load_board(board, settings, root)
+            loaded = load_board(resolve_board(board, {"HERMES_KANBAN_BOARD": board}), settings, root)
             print(
                 f"manifest          {manifest_path(board, root)} (v{loaded.schema_version}, "
                 f"{len(loaded.presets)} presets)"
@@ -526,13 +568,13 @@ def collect_receipts(
             except ContractError as exc:
                 rejected.append({"path": str(path), "code": exc.code, "detail": exc.detail})
                 continue
-            fields = evidence.describe(receipt)
-            fields["signal"] = receipt_signal(receipt)
             try:
                 version = evidence.check_receipt(receipt, signature, key, allow_legacy=allow_legacy, path=path)
             except ContractError as exc:
-                rejected.append({**fields, "path": str(path), "code": exc.code, "detail": exc.detail})
+                rejected.append({"board": "", "task": "", "path": str(path), "code": exc.code, "detail": exc.detail})
                 continue
+            fields = evidence.describe(receipt)
+            fields["signal"] = receipt_signal(receipt)
             if board and fields["board"] != board:
                 continue
             if task and fields["task"] != task:
@@ -719,9 +761,7 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
             "OPERATOR_ONLY",
             "HERMES_KANBAN_TASK is set, so this runs inside an agent task; a merge approval is a human action",
         )
-    task = (args.task or "").strip()
-    if not task:
-        raise ContractError("TASK_INVALID", "pass a task id")
+    task = _resolve_task(args.task)
     root = config.hermes_root()
     settings = config.load_settings(root=root)
     board = resolve_board(args.board)
@@ -764,13 +804,14 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
             )
         deps = receipt.get("resolvedDependencies")
         attested_manifest = deps.get("manifest", "") if isinstance(deps, Mapping) else ""
-        if attested_manifest:
-            current_manifest = _manifest_digest(manifest_path(board, root))
-            if attested_manifest != current_manifest:
-                raise ContractError(
-                    "RECEIPT_INVALID",
-                    f"{path}: manifest digest {attested_manifest} does not match current {current_manifest}",
-                )
+        if not attested_manifest:
+            raise ContractError("RECEIPT_INVALID", f"{path}: receipt records no manifest digest")
+        current_manifest = _manifest_digest(manifest_path(board, root))
+        if attested_manifest != current_manifest:
+            raise ContractError(
+                "RECEIPT_INVALID",
+                f"{path}: manifest digest {attested_manifest} does not match current {current_manifest}",
+            )
         if fields["exit_code"] != 0:
             raise ContractError(
                 "RECEIPT_INVALID", f"{path}: review decision exit code {fields['exit_code']}, needs 0 (ready)"
@@ -784,6 +825,8 @@ def cmd_approve_merge(args: argparse.Namespace) -> int:
             f"approve-merge {board}/{task}\n"
             f"  branch  {branch}\n"
             f"  head    {head}\n"
+            f"  checks  {', '.join(fields['checks']) or '<none>'}\n"
+            f"  manifest {attested_manifest}\n"
             f"  receipt {path}\n"
             f"Type the nonce to attest this merge, or anything else to refuse.\n"
             f"nonce: {nonce}\n"
@@ -825,9 +868,7 @@ def cmd_harvest_check(args: argparse.Namespace) -> int:
 
 
 def _harvest_check(args: argparse.Namespace) -> int:
-    task = (args.task or "").strip()
-    if not task:
-        raise ContractError("TASK_INVALID", "pass a task id")
+    task = _resolve_task(args.task)
     root = config.hermes_root()
     settings = config.load_settings(root=root)
     board = resolve_board(args.board)
@@ -896,6 +937,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
         profile=profile,
         default_timeout_seconds=settings.cmd_timeout_seconds,
     )
+    after_commit = _git_field(repo_root, "HEAD")
+    after_tree = _git_field(repo_root, f"{after_commit}^{{tree}}") if after_commit else ""
+    if after_commit != commit or after_tree != tree or _git_dirty(repo_root):
+        raise ContractError(
+            "WORKTREE_DRIFT",
+            f"{repo_root}: HEAD or the working tree changed while {preset.name} ran; nothing signed",
+        )
     receipt = evidence.build_receipt(
         key=key,
         board=board,
@@ -948,16 +996,19 @@ def _layout(args: argparse.Namespace) -> tuple[worktrees.Layout, str]:
     layout: worktrees.Layout | None = None
     source = "default"
     if board:
+        board = resolve_board(args.board)
         path = manifest_path(board, root)
-        if path.is_file():
-            loaded = load_board(board, settings, root)
-            layout = worktrees.Layout(
-                repo_root=repo_override or loaded.repo_root,
-                worktree_dir=loaded.worktree_dir,
-                branch_prefix=loaded.branch_prefix,
-                base_ref=loaded.base_ref,
-            )
-            source = "manifest"
+        if not path.is_file():
+            raise ContractError("MANIFEST_MISSING", str(path))
+        loaded = load_board(board, settings, root)
+        layout = worktrees.Layout(
+            repo_root=repo_override or loaded.repo_root,
+            worktree_dir=loaded.worktree_dir,
+            branch_prefix=loaded.branch_prefix,
+            base_ref=loaded.base_ref,
+            lock_dir=settings.state_dir / "locks",
+        )
+        source = "manifest"
     if layout is None:
         layout = worktrees.Layout(repo_root=repo_override or worktrees.discover_repo_root())
     return layout, source

@@ -42,6 +42,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import stat
 import tempfile
@@ -61,6 +62,8 @@ PREDICATE_TYPE_V2 = "https://hermes-interlock.dev/worktree-gate/receipt/v2"
 V2_KEYS = ("predicateType", "builder", "externalParameters", "resolvedDependencies", "result")
 LEGACY_FLAG = "--allow-v1-receipt"
 PROFILE_EVIDENCE_SUBDIR = "evidence"
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_KEYID = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def keyid(key: bytes) -> str:
@@ -114,10 +117,19 @@ def sign(key: bytes, payload: Mapping[str, Any]) -> str:
     return hmac.new(key, canonical(payload), hashlib.sha256).hexdigest()
 
 
-def verify(key: bytes, payload: Mapping[str, Any], signature: str) -> bool:
+def _hex_signature(signature: Any) -> str:
+    """The canonical lowercase hex signature, or ``""`` when it is not 64 hex chars."""
     if not isinstance(signature, str):
+        return ""
+    candidate = signature.strip().lower()
+    return candidate if candidate.isascii() and _HEX64.fullmatch(candidate) else ""
+
+
+def verify(key: bytes, payload: Mapping[str, Any], signature: str) -> bool:
+    candidate = _hex_signature(signature)
+    if not candidate:
         return False
-    return hmac.compare_digest(sign(key, payload).encode("ascii"), signature.strip().lower().encode("utf-8"))
+    return hmac.compare_digest(sign(key, payload).encode("ascii"), candidate.encode("ascii"))
 
 
 def build_receipt(
@@ -223,13 +235,7 @@ def check_receipt(
     allow_legacy: bool = False,
     path: Path | str | None = None,
 ) -> int:
-    """Verify one receipt against the current key; return its version.
-
-    ``EVIDENCE_FOREIGN_KEY`` means the payload names a different key than the
-    one in use; ``RECEIPT_INVALID`` means the payload does not match the
-    signature (tampering or corruption); ``EVIDENCE_LEGACY`` means a v1 payload
-    arrived without ``allow_legacy``.
-    """
+    """Verify one receipt against the current key; return its version."""
     where = str(path) if path is not None else "receipt"
     version = receipt_version(receipt)
     if version == 1:
@@ -246,9 +252,26 @@ def check_receipt(
         builder = receipt["builder"]
         if not isinstance(builder, Mapping) or not all(isinstance(builder.get(f), str) for f in ("id", "keyid")):
             raise ContractError("RECEIPT_INVALID", f"{where}: builder needs id and keyid")
+        if not builder["keyid"].isascii() or not _KEYID.fullmatch(builder["keyid"]):
+            raise ContractError("RECEIPT_INVALID", f"{where}: builder.keyid must be sha256:<64 hex>")
+        params = receipt["externalParameters"]
+        checks = params.get("checks", [])
+        if not isinstance(checks, list) or not all(isinstance(item, str) for item in checks):
+            raise ContractError("RECEIPT_INVALID", f"{where}: externalParameters.checks must be a list of names")
+        deps = receipt["resolvedDependencies"]
+        if not all(isinstance(deps.get(name), str) for name in ("commit", "tree", "manifest")):
+            raise ContractError("RECEIPT_INVALID", f"{where}: resolvedDependencies needs commit, tree and manifest")
+        result = receipt["result"]
+        exit_code = result.get("exitCode")
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool):
+            raise ContractError("RECEIPT_INVALID", f"{where}: result.exitCode must be an integer")
+        if "timedOut" in result and not isinstance(result["timedOut"], bool):
+            raise ContractError("RECEIPT_INVALID", f"{where}: result.timedOut must be a boolean")
         current = keyid(key)
-        if not hmac.compare_digest(builder["keyid"].encode("utf-8"), current.encode("ascii")):
+        if not hmac.compare_digest(builder["keyid"].encode("ascii"), current.encode("ascii")):
             raise ContractError("EVIDENCE_FOREIGN_KEY", f"{where}: signed by {builder['keyid']}, current key {current}")
+    if not _hex_signature(signature):
+        raise ContractError("RECEIPT_INVALID", f"{where}: signature must be 64 hex chars")
     if not verify(key, receipt, signature):
         raise ContractError("RECEIPT_INVALID", f"{where}: signature does not match the payload")
     return version

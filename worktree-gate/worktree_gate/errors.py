@@ -14,6 +14,7 @@ ERROR_TABLE: Final[dict[str, str]] = {
     "OVERLAY_FORBIDDEN": "Repo overlay may only set command, workdir and timeout_seconds.",
     "WORKTREE_MISSING": "Task worktree does not exist.",
     "WORKTREE_DIRTY": "Task worktree has uncommitted changes.",
+    "WORKTREE_DRIFT": "HEAD or the working tree changed while the preset ran; nothing signed.",
     "WORKTREE_DIVERGED": "Worktree has commits not reachable from the base ref.",
     "WORKTREE_CREATE_FAILED": "git worktree add failed; no partial worktree was left behind.",
     "TASK_INVALID": "Task id is not a safe worktree name.",
