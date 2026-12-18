@@ -14,11 +14,14 @@ description: >
   repo overlay at the base commit); creates and removes git worktrees under the
   board repo; writes verification logs and HMAC-SHA256 receipts into a host-wide
   state directory; prompts on /dev/tty for merge attestation.
+  Hooks: registers `pre_verify`, which is advisory - at most one continue
+  message per turn, under the host's nudge cap, and silent unless `enforce`
+  is true. It is not a sandbox or an enforcement boundary.
 kind: standalone
 requires_hermes: ">=0.23.6"
-tags: [kanban, worktree, verification, attestation]
+tags: [kanban, worktree, verification, attestation, hooks]
 provides_tools: []
-provides_hooks: []
+provides_hooks: [pre_verify]
 optional_env:
   - HERMES_GATE_EVIDENCE_KEY_FILE
   - HERMES_GATE_STATE_DIR
@@ -51,11 +54,11 @@ config_schema:
     type: list
     default: []
     description: "Additional non-secret env var names passed through to presets."
-  require_signed_receipts:
-    type: bool
-    default: true
-    description: "Require a valid HMAC receipt when collecting review evidence."
   tty_approval_timeout_seconds:
     type: int
     default: 120
     description: "Timeout for the human operator nonce on /dev/tty during approve-merge."
+  enforce:
+    type: bool
+    default: false
+    description: "Shadow first: false logs the pre_verify decision it would have returned to <state_dir>/pre-verify-shadow.log; true lets one continue/block directive reach the worker."

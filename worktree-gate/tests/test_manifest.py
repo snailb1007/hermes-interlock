@@ -197,16 +197,25 @@ def test_preset_conflict_reports_the_overlay_spec(tmp_path):
     assert str(path) in exc.value.detail
 
 
-def test_skip_names_are_sorted_and_deduped(tmp_path):
+def test_skip_names_are_sorted_and_duplicates_rejected(tmp_path):
     loaded = load(
         tmp_path,
         presets={
-            "a": {"command": "x", "skip_names": ["c", "b", "b"]},
+            "a": {"command": "x", "skip_names": ["c", "b"]},
             "b": {"command": "x"},
             "c": {"command": "x"},
         },
     )
     assert loaded.presets["a"].skip_names == ("b", "c")
+    with pytest.raises(ContractError) as exc:
+        load(
+            tmp_path,
+            presets={
+                "a": {"command": "x", "skip_names": ["b", "b"]},
+                "b": {"command": "x"},
+            },
+        )
+    assert exc.value.code == "MANIFEST_INVALID"
 
 
 def test_skip_names_must_name_a_declared_preset(tmp_path):
@@ -365,3 +374,16 @@ def test_v2_fixture_workdir_matches_both_schema_patterns():
         pattern = schema["$defs"]["preset"]["properties"]["workdir"]["pattern"]
         for preset in v2["presets"].values():
             assert re.fullmatch(pattern, preset["workdir"]) is not None
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"presets": {"unit": {"command": "   "}}},
+        {"presets": {"unit": {"command": "x"}}, "branch_prefix": "   "},
+    ],
+)
+def test_whitespace_only_command_and_branch_prefix_rejected(tmp_path, patch):
+    with pytest.raises(ContractError) as exc:
+        manifest.load_manifest(write(tmp_path, base(**patch)))
+    assert exc.value.code == "MANIFEST_INVALID"

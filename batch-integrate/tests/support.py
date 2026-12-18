@@ -1,0 +1,142 @@
+"""Test support: real git repos, real board manifests, real signed receipts."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import subprocess
+from pathlib import Path
+
+GIT_IDENTITY = (
+    "-c",
+    "user.name=integrate",
+    "-c",
+    "user.email=integrate@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+)
+
+PREDICATE_V2 = "https://hermes-interlock.dev/worktree-gate/receipt/v2"
+
+
+def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *GIT_IDENTITY, *args],
+        check=check,
+        capture_output=True,
+        text=True,
+    )
+
+
+def make_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True, capture_output=True)
+    (path / "main.txt").write_text("main\n", encoding="utf-8")
+    git(path, "add", "main.txt")
+    git(path, "commit", "-qm", "chore: seed repo")
+    return path
+
+
+def make_branch(
+    repo: Path,
+    name: str,
+    files: dict[str, str],
+    *,
+    base: str = "main",
+    message: str | None = None,
+) -> str:
+    git(repo, "checkout", "-q", "-B", name, base)
+    for relative, body in sorted(files.items()):
+        target = repo / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+        git(repo, "add", relative)
+    subject = message or f"feat({name.split('/')[-1]}): add {sorted(files)[0]}"
+    git(repo, "commit", "-qm", subject)
+    sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "checkout", "-q", base)
+    return sha
+
+
+def write_board(
+    root: Path,
+    repo: Path,
+    *,
+    slug: str = "demo",
+    presets: dict[str, dict[str, object]] | None = None,
+    pr_metadata: dict[str, object] | None = None,
+    base_ref: str = "refs/heads/main",
+) -> Path:
+    board_dir = root / "kanban" / "boards" / slug
+    board_dir.mkdir(parents=True, exist_ok=True)
+    body: dict[str, object] = {
+        "schema_version": 2,
+        "board_slug": slug,
+        "repo_root": str(repo),
+        "base_ref": base_ref,
+        "presets": presets if presets is not None else {"verify": {"command": "true"}},
+    }
+    if pr_metadata is not None:
+        body["integrate"] = {"pr_metadata": pr_metadata}
+    path = board_dir / "orchestration.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def make_key(path: Path) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_bytes(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, key)
+    finally:
+        os.close(fd)
+    return key
+
+
+def keyid(key: bytes) -> str:
+    return "sha256:" + hashlib.sha256(key).hexdigest()
+
+
+def canonical(payload: dict[str, object]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def receipt_payload(
+    key: bytes,
+    *,
+    commit: str,
+    board: str = "demo",
+    task: str = "t_card",
+    preset: str = "verify",
+    checks: list[str] | None = None,
+    exit_code: int = 0,
+    runner: str = "worker",
+) -> dict[str, object]:
+    return {
+        "predicateType": PREDICATE_V2,
+        "builder": {"id": f"hermes-gate/{runner}", "keyid": keyid(key)},
+        "externalParameters": {
+            "board": board,
+            "task": task,
+            "preset": preset,
+            "checks": sorted(checks if checks is not None else [preset]),
+        },
+        "resolvedDependencies": {"commit": commit, "tree": commit, "manifest": "0" * 64},
+        "result": {"exitCode": exit_code, "timedOut": False, "started": 1.0, "ended": 2.0, "recordedAt": 3.0},
+    }
+
+
+def write_receipt(directory: Path, key: bytes, *, commit: str, **kwargs: object) -> Path:
+    payload = receipt_payload(key, commit=commit, **kwargs)
+    signature = hmac.new(key, canonical(payload), hashlib.sha256).hexdigest()
+    directory.mkdir(parents=True, exist_ok=True)
+    params = payload["externalParameters"]
+    deps = payload["resolvedDependencies"]
+    name = f"{params['board']}--{params['task']}--{deps['commit'][:12]}--{params['preset']}.json"
+    path = directory / name
+    path.write_text(json.dumps({"receipt": payload, "signature": signature}, indent=2, sort_keys=True) + "\n")
+    return path

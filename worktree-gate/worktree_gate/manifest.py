@@ -247,6 +247,8 @@ def _validate_preset(name: str, body: Any, *, overlay: bool) -> None:
         _require(_strings(skip, sequence=True), "MANIFEST_INVALID", f"preset {name!r} skip_names")
         bad = [item for item in skip if not PRESET_NAME.match(item)]
         _require(not bad, "MANIFEST_INVALID", f"preset {name!r} skip_names {bad}")
+        duplicated = sorted({item for item in skip if skip.count(item) > 1})
+        _require(not duplicated, "MANIFEST_INVALID", f"preset {name!r} duplicate skip_names {duplicated}")
     if "fail_fast" in body:
         _require(isinstance(body["fail_fast"], bool), "MANIFEST_INVALID", f"preset {name!r} fail_fast")
     if "max_attempts" in body:

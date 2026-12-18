@@ -1,6 +1,6 @@
 name: batch-integrate
 label: Batch Integrate & PR Gate
-version: 0.2.0
+version: 0.3.0
 manifest_version: 2
 api_version: 1
 license: MIT
@@ -8,9 +8,11 @@ homepage: https://github.com/snailb1007/hermes-interlock/tree/dev/batch-integrat
 author: snailb
 description: >
   Merge card branches in an ephemeral integration worktree, run verification,
-  derive conventional PR metadata from git commits, and lint the PR contract.
-  Disclosure: creates temporary git worktrees, merges branches, pushes branches,
-  and calls the gh CLI to open pull requests.
+  derive conventional PR metadata from git commits plus worktree-gate receipts,
+  and lint the PR contract.
+  Disclosure: creates temporary git worktrees under TMPDIR, merges card branches
+  inside them, never pushes or merges a real branch, and calls the gh CLI to open
+  a pull request only when `hermes integrate pr-metadata --open-pr` is passed.
 kind: standalone
 requires_hermes: ">=0.23.6"
 tags: [git, github, pr, kanban]
