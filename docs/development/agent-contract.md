@@ -5,8 +5,9 @@ and wins on conflict; this file says how to apply it day to day. Nothing here is
 machine-enforced unless a hook, test, or CI job says so.
 
 > **Activation:** this file is the single source of the rules. The repo-root
-> `AGENTS.md` is pending approval; once it exists it must be a short pointer to
-> this file, not a second copy. Never keep two versions of these rules.
+> `AGENTS.md` is a short pointer to this file, not a second copy; without GSD
+> markers it stays untouched by `gsd generate-claude-md` (`.planning/config.json`
+> `claude_md_path`). Never keep two versions of these rules.
 
 ## 0. Two work modes — never mix them
 
@@ -137,6 +138,26 @@ enforcement.
 Review reports state defects concretely and classify each claim as supported,
 partly supported, unverified, misleading or wrong. No summary paragraph.
 
+In Claude Code the roles are played by the global GSD agents. Pick the
+**command**; the command spawns the agents. Repo tuning goes in
+`.planning/config.json` `agent_skills`, never in a forked agent file.
+
+| Role | Command | GSD agents spawned | `agent_skills` |
+| --- | --- | --- | --- |
+| `orchestrator` | `/gsd-new-project`, `/gsd-new-milestone`, `/gsd-discuss-phase`, `/gsd-plan-phase` | `gsd-planner`, `gsd-plan-checker`, `gsd-roadmapper` | — |
+| `builder` | `/gsd-execute-phase`, `/gsd-quick`, `/gsd-code-review --fix` | `gsd-executor`, `gsd-code-fixer` | `superpowers:test-driven-development` (a bypass fix ships the test that reproduces it) |
+| `reviewer` | `/gsd-code-review`, verifier step | `gsd-code-reviewer`, `gsd-verifier` | — (§3 and §8 reach it through `AGENTS.md`) |
+| `scout` | `/gsd-plan-phase` research step, `/gsd-discuss-phase` (advisor mode) | `gsd-phase-researcher`, `gsd-advisor-researcher` | — |
+| — (bug) | `/gsd-debug` | `gsd-debugger` | `superpowers:systematic-debugging` |
+
+Use the plugin form `global:<plugin>:<skill>`: GSD rejects a `global:<skill>`
+whose real path leaves `~/.claude/skills` ("symlink escape"), which is every
+symlinked user skill. On Claude Code, GSD emits the `Skill`-tool directive
+unconditionally without checking whether `<plugin>` is installed (so contributors
+using GSD need the `superpowers` plugin enabled); non-Claude runtimes skip
+plugin-namespaced entries with a warning. Check with
+`node ~/.claude/gsd-core/bin/gsd-tools.cjs query agent-skills <agent>`.
+
 ## 6. Where knowledge goes
 
 - Design decisions and their sources → `docs/research/NNN-*.md`, with a
@@ -152,7 +173,9 @@ partly supported, unverified, misleading or wrong. No summary paragraph.
   (`agent/prompt_builder.py:1680-1688`), which would fork the truth. One source
   only.
 - Emit vendor agent config into the repo (`CLAUDE.md`, `.claude/`, `.codex/`,
-  `opencode.json`, `.clinerules`); the portable file is `AGENTS.md`.
+  `opencode.json`, `.clinerules`); the portable file is `AGENTS.md`. Per-machine
+  shims stay local: `.claude/` and `CLAUDE.md` are gitignored, and a local
+  `.claude/CLAUDE.md` holding `@../AGENTS.md` is how Claude Code loads this file.
 - Write to a live Kanban database, or test a hook against a live board.
 - Commit to `main` or `dev`; use `feat/`, `fix/`, `chore/`, `docs/` branches.
 

@@ -298,3 +298,70 @@ def test_cli_load_board_reads_a_v1_manifest(tmp_path):
     assert loaded.schema_version == 2
     assert sorted(loaded.presets) == ["unit"]
     assert loaded.presets["unit"].serial is True
+
+
+def test_empty_overlay_requires_presets(tmp_path):
+    with pytest.raises(ContractError) as exc:
+        manifest.load_manifest(write(tmp_path, base()), overlay={})
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"max_attempts": None},
+        {"fail_fast": None},
+        {"timeout_seconds": False},
+        {"timeout_seconds": None},
+        {"workdir": None},
+        {"lock_free": None},
+        {"cleanup_hooks": None},
+        {"env_by_profile": None},
+        {"skip_names": None},
+    ],
+)
+def test_null_or_bool_optional_preset_fields_rejected(tmp_path, patch):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, presets={"unit": {"command": "x", **patch}})
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"project_id": None},
+        {"project_id": False},
+        {"integrate": None},
+        {"integrate": []},
+        {"repo_root": 123},
+    ],
+)
+def test_invalid_optional_host_fields_rejected(tmp_path, extra):
+    with pytest.raises(ContractError) as exc:
+        load(tmp_path, **extra)
+    assert exc.value.code == "MANIFEST_INVALID"
+
+
+def test_trailing_newline_rejected_in_identifiers_and_paths(tmp_path):
+    with pytest.raises(ContractError) as exc:
+        manifest.preset_identity("unit", "t_ab12\n")
+    assert exc.value.code == "MANIFEST_INVALID"
+    for bad in (
+        {"board_slug": "demo\n"},
+        {"worktree_dir": "wt\n"},
+        {"presets": {"unit": {"command": "x", "workdir": "sub\n"}}},
+    ):
+        with pytest.raises(ContractError) as exc:
+            load(tmp_path, **bad)
+        assert exc.value.code == "MANIFEST_INVALID"
+
+
+def test_v2_fixture_workdir_matches_both_schema_patterns():
+    import re
+
+    v2 = json.loads((FIXTURES / "manifest_v2.json").read_text(encoding="utf-8"))
+    for kind in ("orchestration", "overlay"):
+        schema = manifest.load_schema(kind)
+        pattern = schema["$defs"]["preset"]["properties"]["workdir"]["pattern"]
+        for preset in v2["presets"].values():
+            assert re.fullmatch(pattern, preset["workdir"]) is not None

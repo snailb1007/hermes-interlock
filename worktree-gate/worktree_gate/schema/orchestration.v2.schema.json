@@ -66,13 +66,15 @@
         "workdir": {
           "description": "Relative subdirectory the command runs in.",
           "type": "string",
-          "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$)).+$"
+          "pattern": "^(?:|(?!/)(?!(.*/)?\\.\\.(/|$)).+)$"
         },
         "timeout_seconds": {
-          "description": "0 means the host default.",
+          "description": "0 means the host default; positive timeouts must be 10-7200.",
           "type": "integer",
-          "minimum": 0,
-          "maximum": 7200
+          "oneOf": [
+            { "const": 0 },
+            { "minimum": 10, "maximum": 7200 }
+          ]
         },
         "lock_free": {
           "description": "Host-only serial flag: allow concurrent runs.",
